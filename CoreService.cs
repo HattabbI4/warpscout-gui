@@ -3,14 +3,13 @@ using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
 
 namespace WarpscoutGui;
 
 public static class CoreService
 {
-    private const string DefaultAwgI1 = "<r 2><b 0x858000010001000000000669636c6f756403636f6d0000010001c00c000100010000105a00044d583737>";
+    internal const string DefaultAwgI1 = "<r 2><b 0x858000010001000000000669636c6f756403636f6d0000010001c00c000100010000105a00044d583737>";
     public const string CoreGithubRepo = "vernette/warpscout";
     internal const string GithubLatestApi = $"https://api.github.com/repos/{CoreGithubRepo}/releases/latest";
 
@@ -164,7 +163,7 @@ public static class CoreService
             return false;
         if (!string.Equals(settings.CoreRepo, CoreGithubRepo, StringComparison.OrdinalIgnoreCase))
             return true;
-        return TryParseCoreVersion(installedVersion, out var ver) && ver < new Version(0, 17);
+        return TryParseCoreVersion(installedVersion, out var ver) && ver < new Version(0, 19, 0);
     }
 
     internal static bool TryParseCoreVersion(string? raw, out Version version) =>
@@ -317,6 +316,54 @@ public static class CoreService
 
     public static string ResolveAccountPath() => Path.Combine(AppDataDir, "warpscout-account.json");
 
+    // Two different Windows paths can refer to the same file through a hard link.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileId { public ulong Volume; public Guid Id; }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        int infoClass, out FileId info, int size);
+
+    internal static void ValidatePaths(string account, string? config = null, string? report = null)
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ids = new HashSet<FileId>();
+        static string DirectoryPath(DirectoryInfo dir)
+        {
+            if (dir.Parent == null) return dir.FullName;
+            if (dir.LinkTarget != null) return dir.ResolveLinkTarget(true)!.FullName;
+            return Path.Combine(DirectoryPath(dir.Parent), dir.Name);
+        }
+        void Check(string? path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            var file = new FileInfo(path);
+            if (file.Directory == null || !paths.Add(Path.Combine(DirectoryPath(file.Directory), file.Name))
+                || (!file.Exists && file.LinkTarget != null))
+                throw new InvalidOperationException(Strings.Instance.ProtectedFile);
+            if (!file.Exists) return;
+            using var handle = File.OpenHandle(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (!GetFileInformationByHandleEx(handle, 18 /* FileIdInfo */, out var id, Marshal.SizeOf<FileId>()))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            if (!ids.Add(id)) throw new InvalidOperationException(Strings.Instance.ProtectedFile);
+        }
+        Check(SettingsPath);
+        Check(LastScanPath);
+        Check(LastScanPath + ".tmp");
+        Check(ResolveAccountPath());
+        if (!paths.Comparer.Equals(Path.GetFullPath(account), ResolveAccountPath())) Check(account);
+        Check(config);
+        Check(report);
+    }
+
+    internal static (bool Save, string? Error) ScanCompletion(bool done, bool stopped, int exitCode, string stderr)
+    {
+        if (stopped) return (true, null);
+        if (exitCode != 0)
+            return (done, string.IsNullOrWhiteSpace(stderr) ? Strings.Instance.ProcessExitedCode(exitCode) : stderr);
+        return (done, done ? null : Strings.Instance.ScanErrorDefault);
+    }
+
     public static AccountData? ReadAccount(string accPath)
     {
         try
@@ -336,6 +383,7 @@ public static class CoreService
     public static async Task EnsureAccountAsync(string corePath, string accPath, CancellationToken ct)
     {
         if (ReadAccount(accPath) != null) return;
+        if (File.Exists(accPath)) throw new InvalidOperationException(Strings.Instance.AccountMissingErr);
         await RegisterAccountAsync(corePath, accPath, ct);
     }
 
@@ -376,72 +424,29 @@ public static class CoreService
         return ReadAccount(accPath) ?? throw new InvalidOperationException(s.RegisterReadErr);
     }
 
-    public static string ExportConfig(string accPath, string endpoint, string proto, Awg31Options? awg31 = null)
+    public static string ExportConfig(string accPath, string endpoint, string proto, Awg31Options? awg31 = null) =>
+        new ScanProfile { AccountPath = accPath, Proto = proto, Awg31 = awg31 ?? new() }
+            .Export(endpoint, ConfigFormat.Native);
+
+    internal static string RenderMasque(MasqueAccount account, string endpoint, string proto)
     {
-        var s = Strings.Instance;
-        var acc = ReadAccount(accPath) ?? throw new InvalidOperationException(s.AccountMissingErr);
-
-        if (proto == "masque" || proto == "masque-h2")
+        var host = ExtractHost(endpoint);
+        var isV6 = host.Contains(':');
+        var obj = new Dictionary<string, object>
         {
-            if (acc.Masque == null)
-                throw new InvalidOperationException(s.MasqueMissingErr);
+            ["private_key"] = account.PrivateKey,
+            ["endpoint_v4"] = (!isV6 && proto == "masque") ? host : "162.159.198.2",
+            ["endpoint_v6"] = (isV6 && proto == "masque") ? host : "2606:4700:103::2",
+            ["endpoint_pub_key"] = account.PeerPublicKey,
+            ["id"] = account.ID,
+            ["access_token"] = account.Token,
+            ["ipv4"] = account.IPv4,
+            ["ipv6"] = account.IPv6,
+        };
+        if (proto == "masque-h2")
+            obj[isV6 ? "endpoint_h2_v6" : "endpoint_h2_v4"] = host;
 
-            var host = ExtractHost(endpoint);
-            var isV6 = host.Contains(':');
-            var obj = new Dictionary<string, object>
-            {
-                ["private_key"] = acc.Masque.PrivateKey,
-                ["endpoint_v4"] = (!isV6 && proto == "masque") ? host : "162.159.198.2",
-                ["endpoint_v6"] = (isV6 && proto == "masque") ? host : "2606:4700:103::2",
-                ["endpoint_pub_key"] = acc.Masque.PeerPublicKey,
-                ["id"] = acc.Masque.ID,
-                ["access_token"] = acc.Masque.Token,
-                ["ipv4"] = acc.Masque.IPv4,
-                ["ipv6"] = acc.Masque.IPv6,
-            };
-            if (proto == "masque-h2")
-                obj[isV6 ? "endpoint_h2_v6" : "endpoint_h2_v4"] = host;
-
-            return JsonSerializer.Serialize(obj, IndentedJson);
-        }
-
-        bool isAwg31 = string.Equals(proto, "awg31", StringComparison.OrdinalIgnoreCase);
-        bool isAwg = isAwg31 || string.Equals(proto, "awg", StringComparison.OrdinalIgnoreCase);
-        if (isAwg31 && awg31?.FindFirstInvalidRange() is { } bad)
-            throw new InvalidOperationException(s.Awg31InvalidRangeErr(bad.Flag, bad.Value));
-
-        var addr = string.IsNullOrWhiteSpace(acc.IPv4) ? "172.16.0.2" : acc.IPv4;
-        var sb = new StringBuilder();
-        sb.AppendLine("[Interface]");
-        sb.AppendLine($"Address = {addr}/32");
-        sb.AppendLine($"PrivateKey = {acc.PrivateKey}");
-        sb.AppendLine("DNS = 1.1.1.1, 1.0.0.1");
-        if (isAwg)
-        {
-            sb.AppendLine("Jc = 6");
-            sb.AppendLine("Jmin = 10");
-            sb.AppendLine("Jmax = 50");
-            sb.AppendLine($"I1 = {DefaultAwgI1}");
-            if (isAwg31 && awg31 != null)
-            {
-                foreach (var (_, confKey, value) in awg31.GetRangeFields())
-                {
-                    if (!string.IsNullOrWhiteSpace(value))
-                        sb.AppendLine($"{confKey} = {value.Trim()}");
-                }
-                if (awg31.DisableCookies)
-                    sb.AppendLine("DisableCookies = on");
-                if (awg31.RandomTrailers)
-                    sb.AppendLine("RandomTrailers = on");
-            }
-        }
-        sb.AppendLine();
-        sb.AppendLine("[Peer]");
-        sb.AppendLine($"PublicKey = {acc.PeerPublicKey}");
-        sb.AppendLine($"Endpoint = {endpoint}");
-        sb.AppendLine("AllowedIPs = 0.0.0.0/0");
-        sb.AppendLine("PersistentKeepalive = 25");
-        return sb.ToString();
+        return JsonSerializer.Serialize(obj, IndentedJson);
     }
 
     internal static string ExtractHost(string endpoint)

@@ -36,7 +36,8 @@
   - Supports **AmneziaWG**, **AmneziaWG 3.1** (`padding`, handshake timings, `random-trailers`, `disable-cookies`), **WireGuard**, **MASQUE (QUIC)**, and **MASQUE H2 (TCP)**.
   - Configurable Cloudflare node exclusion (e.g., `DME`), in-tunnel ping verification (`-P`), full subnet scanning (`-f`), and speed testing (`-speed`).
   - Dedicated **Advanced Scanner** tab for passing custom CLI flags directly to `warpscout scan`.
-- **Servers, Config Export & Local Proxy:** Live-streaming endpoint table highlighting the best server, click-to-copy addresses, `.conf` / `.json` config export, built-in local SOCKS5 proxy on `127.0.0.1:1080`, system tray minimization, and configurable exit confirmation while the proxy is active.
+- **Servers and local proxy.** The live table highlights the best server. Click an address to copy it. The built-in SOCKS5 proxy listens on `127.0.0.1:1080`. You can minimize to the tray and enable a warning when exiting with the proxy running.
+- **Config export.** Choose **Save config** for the best server or **Config** in a table row. Formats include the native profile, Xray (WireGuard, AmneziaWG via 3x-ui, MASQUE H2/H3 with Xray 26.10.21+), and sing-box (WireGuard). As in [warpscout 0.19.0](https://github.com/vernette/warpscout/releases/tag/v0.19.0), the JSON array goes in Xray’s `outbounds` or sing-box’s `endpoints`. Exported files contain private keys.
 - **Built-in App Auto-Updater:** Checks GitHub Releases for updates, downloads in the background with SHA-256 verification, displays localized release notes, and supports rollback to previous versions (`v0.5.0`+).
 
 ## Screenshots

@@ -70,6 +70,296 @@ public sealed class WarpscoutTests : IDisposable
 
     // --- CoreService tests ---
 
+    [Fact]
+    public void ScanArguments_OnlyRemovesOutputFlagsAndKeepsValues()
+    {
+        var forwarded = new List<string>();
+        var path = WriteValidAccount();
+        var profile = ScanProfile.FromArguments("wg",
+            ["scan", "-p", "awg31", "--json", "-conf", "json", "-o", "stream-json", "-a", path,
+             "-exclude-node=FRA", "-stream-json=false", "-random-trailers=false"], "0.19.0", forwarded);
+        Assert.Equal("awg31", profile.Proto);
+        Assert.Equal("json", profile.ConfigPath);
+        Assert.Equal("stream-json", profile.ReportPath);
+        Assert.Equal("FRA", profile.ExcludedNodes);
+        Assert.False(profile.Awg31.RandomTrailers);
+        Assert.Equal(["scan", "-stream-json", "-p", "awg31", "-conf", "json", "-o", "stream-json",
+            "-exclude-node=FRA", "-random-trailers=false", "-a", path], forwarded);
+    }
+
+    [Fact]
+    public void Socks_UsesOuterAndInnerProtocolsAndTheirOptions()
+    {
+        var profile = ScanProfile.FromArguments("wg",
+            ["--proto=awg31", "-through", "162.159.192.1:2408", "-inner-proto=wg",
+             "-jc", "8", "-jmin", "12", "-jmax", "54", "-i1", "<r 12>", "-padding=20", "-speed"], "0.19.0");
+        var args = new List<string>();
+        profile.AppendSocksArgs(args, "162.159.192.2:500");
+        Assert.Equal(["socks", "-e", "162.159.192.2:500", "-p", "awg31", "-P", "1080", "-a", profile.AccountPath,
+            "-through", "162.159.192.1:2408", "-inner-proto", "wg", "-jc=8", "-jmin=12", "-jmax=54",
+            "-i1=<r 12>", "-padding", "20", "-random-trailers"], args);
+        args.Clear();
+        ScanProfile.FromArguments("masque-h2", ["-masque-sni", "test.example", "-masque-attempts=3"])
+            .AppendSocksArgs(args, "162.159.198.1:443");
+        Assert.Contains("-masque-sni=test.example", args);
+        Assert.Contains("-masque-attempts=3", args);
+    }
+
+    [Fact]
+    public void GeneratedAwg_ReusesCapturedSettingsWithoutSavingKeys()
+    {
+        var profile = ScanProfile.FromArguments("awg31", ["-a", WriteValidAccount(), "-gen-junk", "-gen-i1=dns"], "0.19.0");
+        const string endpoint = "162.159.192.7:500";
+        Assert.Throws<InvalidOperationException>(() => profile.AppendSocksArgs(new List<string>(), endpoint));
+        // warpscout v0.19.0 wgconf.go renderIface, with synthetic keys and I1.
+        profile.ReadNative("""
+            [Interface]
+            Address = 172.16.0.5/32
+            PrivateKey = fixture-private
+            DNS = 1.1.1.1, 1.0.0.1
+            Jc = 8
+            Jmin = 12
+            Jmax = 54
+            I1 = <r 12><b 0xaabb>
+            ContentPaddingAddition = 16-128
+            RandomTrailers = on
+
+            [Peer]
+            PublicKey = fixture-public
+            Endpoint = 162.159.192.1:2408
+            AllowedIPs = 0.0.0.0/0
+            PersistentKeepalive = 25
+            """);
+        var args = new List<string>();
+        profile.AppendSocksArgs(args, endpoint);
+        Assert.Contains("-jc=8", args);
+        Assert.Contains("-i1=<r 12><b 0xaabb>", args);
+        Assert.DoesNotContain("-gen-junk", args);
+        var native = profile.Export(endpoint, ConfigFormat.Native);
+        Assert.Contains("Endpoint = " + endpoint, native);
+        Assert.Contains("PrivateKey = priv-key-wg", native);
+        using var doc = JsonDocument.Parse(profile.Export(endpoint, ConfigFormat.Xray));
+        Assert.Equal(8, doc.RootElement[0].GetProperty("settings").GetProperty("jc").GetInt32());
+        var saved = JsonSerializer.Serialize(profile);
+        Assert.DoesNotContain("fixture-private", saved);
+        Assert.DoesNotContain("priv-key-wg", saved);
+        Assert.DoesNotContain(endpoint, saved);
+    }
+
+    [Fact]
+    public async Task EnsureAccount_DoesNotReplaceAnUnreadableAccount()
+    {
+        var path = WriteTempFile("existing.json", "incomplete");
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CoreService.EnsureAccountAsync("missing.exe", path, CancellationToken.None));
+        Assert.Equal(Strings.Instance.AccountMissingErr, error.Message);
+        Assert.Equal("incomplete", File.ReadAllText(path));
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool CreateHardLink(string link, string existingFile, IntPtr securityAttributes);
+
+    [Fact]
+    public void ValidatePaths_RejectsHardLinkToAccount()
+    {
+        var path = WriteValidAccount();
+        var alias = Path.Combine(_tempDir, "alias.conf");
+        Assert.True(CreateHardLink(alias, path, IntPtr.Zero));
+        Assert.Throws<InvalidOperationException>(() => CoreService.ValidatePaths(path, alias));
+    }
+
+    [Fact]
+    public void ValidatePaths_RejectsConflictsBeforeAnyWrite()
+    {
+        var account = WriteValidAccount();
+        var config = Path.Combine(_tempDir, "new.conf");
+        var report = Path.Combine(_tempDir, "report.txt");
+        CoreService.ValidatePaths(account, config, report);
+        CoreService.ValidatePaths(account, Path.Combine(_tempDir, "new-dir", "result.conf"));
+        Assert.Throws<InvalidOperationException>(() => CoreService.ValidatePaths(account, account));
+        Assert.Throws<InvalidOperationException>(() => CoreService.ValidatePaths(account, config, account));
+        Assert.Throws<InvalidOperationException>(() => CoreService.ValidatePaths(account, config, Path.Combine(_tempDir, ".", "NEW.conf")));
+        Assert.Throws<InvalidOperationException>(() => CoreService.ValidatePaths(CoreService.SettingsPath));
+        Assert.Throws<InvalidOperationException>(() => CoreService.ValidatePaths(account, CoreService.LastScanPath));
+        Assert.Throws<InvalidOperationException>(() => CoreService.ValidatePaths(account, CoreService.ResolveAccountPath()));
+        Assert.False(File.Exists(config));
+        Assert.NotNull(CoreService.ReadAccount(account));
+    }
+
+    [Fact]
+    public void GeneratedProfile_RejectsTruncatedOutput()
+    {
+        var profile = ScanProfile.FromArguments("awg", ["-gen-junk"]);
+        Assert.Throws<InvalidOperationException>(() => profile.ReadNative("[Interface]\nPrivateKey = test\n"));
+        Assert.Null(profile.Interfaces);
+    }
+
+    [Fact]
+    public void ScanCompletion_LateWriteFailureKeepsServersAndReportsError()
+    {
+        var (save, error) = CoreService.ScanCompletion(true, false, 1, "failed to write config");
+        Assert.True(save);
+        Assert.Equal("failed to write config", error);
+        Assert.False(CoreService.ScanCompletion(false, false, 1, "").Save);
+        Assert.Null(CoreService.ScanCompletion(true, false, 0, "").Error);
+        Assert.Null(CoreService.ScanCompletion(false, true, 1, "").Error);
+    }
+
+    [Fact]
+    public void LegacyHistory_SnapshotsSettingsOnce()
+    {
+        var current = new Awg31Options { Padding = "5" };
+        var profile = new SavedScan { Proto = "awg31" }.RestoreProfile(current);
+        current.Padding = "42";
+        Assert.True(profile.Legacy);
+        Assert.Equal("5", profile.Awg31.Padding);
+    }
+
+    [Fact]
+    public void ClientExport_WireGuardUsesSelectedPeerAndScanOptions()
+    {
+        var profile = ScanProfile.FromArguments("wg", ["--account=" + WriteValidAccount(), "-6", "-mtu", "1350"]);
+        const string endpoint = "[2606:4700:d0::9]:2408";
+        using var sing = JsonDocument.Parse(profile.Export(endpoint, ConfigFormat.SingBox));
+        var entry = sing.RootElement[0];
+        Assert.Equal("wireguard", entry.GetProperty("type").GetString());
+        Assert.Equal("2606:4700:110::2/128", entry.GetProperty("address")[0].GetString());
+        Assert.Equal(1350, entry.GetProperty("mtu").GetInt32());
+        var peer = entry.GetProperty("peers")[0];
+        Assert.Equal("2606:4700:d0::9", peer.GetProperty("address").GetString());
+        Assert.Equal(2408, peer.GetProperty("port").GetInt32());
+        Assert.Equal("::/0", peer.GetProperty("allowed_ips")[0].GetString());
+        using var xray = JsonDocument.Parse(profile.Export(endpoint, ConfigFormat.Xray));
+        var settings = xray.RootElement[0].GetProperty("settings");
+        Assert.Equal(endpoint, settings.GetProperty("peers")[0].GetProperty("endpoint").GetString());
+        Assert.Equal("priv-key-wg", settings.GetProperty("secretKey").GetString());
+        Assert.Equal("2606:4700:4700::1111", settings.GetProperty("remoteDNS")[0].GetString());
+        Assert.Throws<InvalidOperationException>(() => profile.Export("127.0.0.1:0", ConfigFormat.SingBox));
+    }
+
+    [Theory]
+    [InlineData("masque", "h3")]
+    [InlineData("masque-h2", "h2")]
+    public void XrayMasque_UsesMasqueKeysAndAlpn(string proto, string alpn)
+    {
+        var profile = ScanProfile.FromArguments(proto, ["-a", WriteValidAccount(), "-masque-sni=test.example", "-no-dns"]);
+        var json = profile.Export("162.159.198.1:443", ConfigFormat.Xray);
+        Assert.DoesNotContain("masque-tok", json);
+        Assert.DoesNotContain("priv-key-wg", json);
+        using var doc = JsonDocument.Parse(json);
+        var entry = doc.RootElement[0];
+        Assert.False(entry.GetProperty("settings").TryGetProperty("remoteDNS", out _));
+        var stream = entry.GetProperty("streamSettings");
+        var tls = stream.GetProperty("tlsSettings");
+        Assert.Equal(alpn, tls.GetProperty("alpn")[0].GetString());
+        Assert.Equal("test.example", tls.GetProperty("serverName").GetString());
+        Assert.Equal("masque-priv", stream.GetProperty("masqueSettings").GetProperty("warp").GetProperty("privateKey").GetString());
+        Assert.DoesNotContain(ConfigFormat.SingBox, profile.Formats());
+    }
+
+    [Theory]
+    [InlineData("awg", "0.19.0", false)]
+    [InlineData("awg31", "0.17.0", false)]
+    [InlineData("awg31", "0.19.0", true)]
+    public void XrayAwg_PreservesCoreDefaults(string proto, string version, bool modern)
+    {
+        var profile = ScanProfile.FromArguments(proto, ["-a", WriteValidAccount(), "-jc=9", "-i1=none"], version);
+        using var doc = JsonDocument.Parse(profile.Export("162.159.192.2:2408", ConfigFormat.Xray));
+        var entry = doc.RootElement[0];
+        Assert.Equal("amneziawg", entry.GetProperty("protocol").GetString());
+        var s = entry.GetProperty("settings");
+        Assert.Equal(9, s.GetProperty("jc").GetInt32());
+        Assert.False(s.TryGetProperty("i1", out _));
+        Assert.Equal("4", s.GetProperty("h4").GetString());
+        Assert.Equal(0, s.GetProperty("s1").GetInt32());
+        Assert.Equal(modern, s.GetProperty("randomTrailers").GetBoolean());
+        Assert.Equal(modern, s.TryGetProperty("contentPaddingAddition", out var padding));
+        if (modern) Assert.Equal("16-128", padding.GetString());
+        Assert.Throws<InvalidOperationException>(() => profile.Export("162.159.192.2:2408", ConfigFormat.SingBox));
+    }
+
+    [Fact]
+    public void Awg31_ExplicitOffOverridesNewDefaults()
+    {
+        var args = new List<string> { "-a", WriteValidAccount() };
+        new Awg31Options { Padding = "0", DisableCookies = true }.AppendCliArgs(args);
+        Assert.Contains("-random-trailers=false", args);
+        var profile = ScanProfile.FromArguments("awg31", args.ToArray(), "v0.19.0");
+        using var doc = JsonDocument.Parse(profile.Export("162.159.192.2:2408", ConfigFormat.Xray));
+        var settings = doc.RootElement[0].GetProperty("settings");
+        Assert.False(settings.GetProperty("randomTrailers").GetBoolean());
+        Assert.True(settings.GetProperty("disableCookies").GetBoolean());
+        Assert.Equal("0", settings.GetProperty("contentPaddingAddition").GetString());
+    }
+
+    [Fact]
+    public void ClientExport_RejectsIncompatibleOptions()
+    {
+        Assert.Equal([ConfigFormat.Native], ScanProfile.FromArguments("wg", ["-table-off"]).Formats());
+        Assert.DoesNotContain(ConfigFormat.SingBox, ScanProfile.FromArguments("wg", ["-dns=1.1.1.1"]).Formats());
+        Assert.Equal([ConfigFormat.Native], ScanProfile.FromArguments("wg", ["-through=x", "-inner-proto=awg"]).Formats());
+    }
+
+    [Fact]
+    public void ClientExport_ChainRestoresKeysWithoutPersistingThem()
+    {
+        var path = WriteValidAccount();
+        var account = CoreService.ReadAccount(path)!;
+        account.Outer = new AccountData { PrivateKey = "outer-secret", PeerPublicKey = "outer-public" };
+        File.WriteAllText(path, JsonSerializer.Serialize(account));
+        var profile = ScanProfile.FromArguments("wg", ["-a", path, "-through=162.159.192.1:2408"]);
+        // warpscout v0.19.0 wgconf.go renderIface, with synthetic keys.
+        profile.ReadNative("""
+            [Interface]
+            Address = 172.16.0.5/32
+            PrivateKey = fixture-private
+
+            [Peer]
+            PublicKey = fixture-public
+            Endpoint = 162.159.192.1:2408
+            AllowedIPs = 0.0.0.0/0
+            PersistentKeepalive = 25
+
+            [Interface]
+            Address = 172.16.0.3/32
+            PrivateKey = fixture-private
+            DNS = 1.1.1.1, 1.0.0.1
+            MTU = 1200
+
+            [Peer]
+            PublicKey = fixture-public
+            Endpoint = 162.159.192.2:2408
+            AllowedIPs = 0.0.0.0/0
+            PersistentKeepalive = 25
+            """);
+        var saved = JsonSerializer.Serialize(profile);
+        Assert.DoesNotContain("fixture-private", saved);
+        Assert.DoesNotContain("fixture-public", saved);
+        profile = JsonSerializer.Deserialize<ScanProfile>(saved)!;
+        const string selected = "162.159.192.3:500";
+        using var sing = JsonDocument.Parse(profile.Export(selected, ConfigFormat.SingBox));
+        var entries = sing.RootElement;
+        Assert.Equal("outer-secret", entries[0].GetProperty("private_key").GetString());
+        Assert.Equal("priv-key-wg", entries[1].GetProperty("private_key").GetString());
+        Assert.Equal(500, entries[1].GetProperty("peers")[0].GetProperty("port").GetInt32());
+        Assert.Equal("WG WARP OUTER", entries[1].GetProperty("detour").GetString());
+        using var xray = JsonDocument.Parse(profile.Export(selected, ConfigFormat.Xray));
+        var sockopt = xray.RootElement[1].GetProperty("streamSettings").GetProperty("sockopt");
+        Assert.Equal("WG WARP OUTER", sockopt.GetProperty("dialerProxy").GetString());
+    }
+
+    [Fact]
+    public void CompareEndpoints_UsesDisplayedTunnelLatencyThenEndpointLatency()
+    {
+        var a = new EndpointItem { TunPingMs = 12.99, PingMs = 4 };
+        var b = new EndpointItem { TunPingMs = 12.01, PingMs = 6 };
+        Assert.True(MainWindow.CompareEndpoints(a, b) < 0);
+        a.TunPingMs = 0.465;
+        b.TunPingMs = 0.464;
+        Assert.Equal(0.47, a.ShownPing);
+        Assert.True(MainWindow.CompareEndpoints(a, b) > 0);
+    }
+
     [Theory]
     [InlineData("162.159.192.1:2408", "162.159.192.1")]
     [InlineData("162.159.192.1", "162.159.192.1")]
@@ -410,7 +700,7 @@ public sealed class WarpscoutTests : IDisposable
             withLocation.TunPingMs = 71.8;
             Assert.Equal(71.8, withLocation.EffectivePingMs);
             Assert.Equal("Schiphol", withLocation.DisplayLocation);
-            Assert.Equal("72 ms", withLocation.DisplayPing);
+            Assert.Equal("71 ms", withLocation.DisplayPing);
         }
         finally
         {
@@ -961,9 +1251,8 @@ public sealed class WarpscoutTests : IDisposable
             ["padding 16-128", "rekey-after 120", "keepalive-timeout 10-20", "random-trailers", "disable-cookies"],
             summary);
 
-        var parsed = Awg31Options.ParseFromCliArgs(
-            ["scan", "-p", "awg31", "--padding=16-128", "-rekey-after", "120", "-rekey-timeout=5", "-reject-after", "180", "--keepalive-timeout", "10-20", "-max-handshakes", "18", "-disable-cookies", "-random-trailers=1", "-random-trailers=false"],
-            startIdx: 1);
+        var parsed = ScanProfile.FromArguments("wg",
+            ["scan", "-p", "awg31", "--padding=16-128", "-rekey-after", "120", "-rekey-timeout=5", "-reject-after", "180", "--keepalive-timeout", "10-20", "-max-handshakes", "18", "-disable-cookies", "-random-trailers=1", "-random-trailers=false"]).Awg31;
         Assert.Equal("16-128", parsed.Padding);
         Assert.Equal("120", parsed.RekeyAfter);
         Assert.Equal("5", parsed.RekeyTimeout);
@@ -973,9 +1262,7 @@ public sealed class WarpscoutTests : IDisposable
         Assert.True(parsed.DisableCookies);
         Assert.False(parsed.RandomTrailers);
 
-        var dangling = Awg31Options.ParseFromCliArgs(["-padding", "-P", "-random-trailers"]);
-        Assert.Equal("", dangling.Padding);
-        Assert.True(dangling.RandomTrailers);
+        Assert.Throws<InvalidOperationException>(() => ScanProfile.FromArguments("awg31", ["-padding"]));
 
         var bad = new Awg31Options { Padding = "16-64", RejectAfter = " 200-100 " };
         var err = bad.FindFirstInvalidRange();
@@ -1005,16 +1292,17 @@ public sealed class WarpscoutTests : IDisposable
     }
 
     [Fact]
-    public void ShouldAutoUpgradeCore_UpgradesDefaultCoreBelow0170_AndPreservesCustomOrCurrent()
+    public void ShouldAutoUpgradeCore_UpgradesDefaultCoreBelow0190_AndPreservesCustomOrCurrent()
     {
         var upstreamSettings = new AppSettings { CoreRepo = CoreService.CoreGithubRepo };
 
         Assert.True(CoreService.ShouldAutoUpgradeCore(CoreService.DefaultDownloadedCorePath, upstreamSettings, "v0.16.1"));
         Assert.True(CoreService.ShouldAutoUpgradeCore(CoreService.DefaultDownloadedCorePath, upstreamSettings, "0.16.9"));
         Assert.True(CoreService.ShouldAutoUpgradeCore(CoreService.DefaultDownloadedCorePath, upstreamSettings, "0.16"));
-        Assert.False(CoreService.ShouldAutoUpgradeCore(CoreService.DefaultDownloadedCorePath, upstreamSettings, "v0.17"));
-        Assert.False(CoreService.ShouldAutoUpgradeCore(CoreService.DefaultDownloadedCorePath, upstreamSettings, "v0.17.0"));
-        Assert.False(CoreService.ShouldAutoUpgradeCore(CoreService.DefaultDownloadedCorePath, upstreamSettings, "v0.17.1-rc1"));
+        Assert.True(CoreService.ShouldAutoUpgradeCore(CoreService.DefaultDownloadedCorePath, upstreamSettings, "v0.17"));
+        Assert.True(CoreService.ShouldAutoUpgradeCore(CoreService.DefaultDownloadedCorePath, upstreamSettings, "v0.18.0"));
+        Assert.False(CoreService.ShouldAutoUpgradeCore(CoreService.DefaultDownloadedCorePath, upstreamSettings, "v0.19.0"));
+        Assert.False(CoreService.ShouldAutoUpgradeCore(CoreService.DefaultDownloadedCorePath, upstreamSettings, "v0.19.1-rc1"));
         Assert.False(CoreService.ShouldAutoUpgradeCore(CoreService.DefaultDownloadedCorePath, upstreamSettings, "dev"));
         Assert.False(CoreService.ShouldAutoUpgradeCore(@"C:\custom\warpscout.exe", upstreamSettings, "v0.16.1"));
     }

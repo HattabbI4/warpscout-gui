@@ -42,6 +42,7 @@ public partial class MainWindow : FluentWindow
     private string _accountPath = "";
     private AccountData? _account;
     private string _selectedProto = "awg";
+    private ScanProfile _profile = new();
     private DateTimeOffset? _lastScanTime;
     private string? _bestEndpoint;
 
@@ -133,6 +134,7 @@ public partial class MainWindow : FluentWindow
     {
         var saved = CoreService.LoadLastScan();
         if (saved == null) return;
+        _profile = saved.RestoreProfile(_settings.Awg31);
 
         if (!string.IsNullOrWhiteSpace(saved.Proto))
         {
@@ -171,13 +173,14 @@ public partial class MainWindow : FluentWindow
         _lastScanTime = saved.ScannedAt != default ? saved.ScannedAt.ToLocalTime() : null;
     }
 
-    private void SaveCurrentScan(string proto)
+    private void SaveCurrentScan()
     {
         if (_endpoints.Count == 0 || _lastScanTime == null) return;
         var scan = new SavedScan
         {
             ScannedAt = _lastScanTime.Value,
-            Proto = proto,
+            Proto = _profile.Proto,
+            Profile = _profile,
             BestEndpoint = _endpoints.FirstOrDefault(x => x.IsBest)?.Endpoint ?? "",
             Endpoints = _endpoints.Select(ep => new SavedEndpoint
             {
@@ -314,7 +317,7 @@ public partial class MainWindow : FluentWindow
 
         await RefreshCoreAndAccountAsync();
 
-        // First-launch or upgrading from the temporary fork / pre-0.17 core: download upstream core and lock UI.
+        // Only upgrade the managed core. Leave custom executables untouched.
         if (CoreService.ShouldAutoUpgradeCore(_corePath, _settings, _coreVersion))
             await DownloadOrUpdateCoreAsync();
     }
@@ -1244,7 +1247,7 @@ public partial class MainWindow : FluentWindow
         foreach (var item in _endpoints)
             item.RefreshLocale();
         UpdateSocksUI(_socksProcess != null && !_socksProcess.HasExited);
-        TxtServersSubtitle.Text = s.ServersSubtitle;
+        TxtServersSubtitle.Text = _profile.Legacy ? s.LegacyProfile : s.ServersSubtitle;
         UpdateLastScanTimeUI();
         if (_endpoints.Count == 0 && ScanProgressCard.Visibility != Visibility.Visible)
             TxtEmptyTable.Text = s.EmptyTableInitial;
@@ -1262,11 +1265,6 @@ public partial class MainWindow : FluentWindow
             UpdateHeroSubtitle();
         }
     }
-
-    private Awg31Options GetEffectiveAwg31Options() =>
-        _isAdvancedScanMode
-            ? Awg31Options.ParseFromCliArgs(SplitCliArgs(TxtCustomFlags.Text))
-            : _settings.Awg31;
 
     private void SyncAwg31FromUI()
     {
@@ -1480,6 +1478,41 @@ public partial class MainWindow : FluentWindow
             }
         }
 
+        var psi = new ProcessStartInfo(_corePath)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        try
+        {
+            var args = _isAdvancedScanMode ? SplitCliArgs(TxtCustomFlags.Text) : new List<string>();
+            if (!_isAdvancedScanMode)
+            {
+                args.AddRange(["-p", _selectedProto]);
+                if (_selectedProto == "awg31") _settings.Awg31.AppendCliArgs(args);
+                if (ChkPing.IsChecked == true) args.Add("-P");
+                if (!_selectedProto.StartsWith("masque") && ChkDme.IsChecked == true)
+                {
+                    var nodes = ParseExcludedNodes(TxtExcludeNode.Text);
+                    if (nodes.Count > 0) args.AddRange(["-exclude-node", string.Join(",", nodes)]);
+                }
+                if (ChkFull.IsChecked == true) args.Add("-f");
+                if (ChkSpeed.IsChecked == true) args.Add("-speed");
+            }
+            var profile = ScanProfile.FromArguments("wg", args.ToArray(), _coreVersion, psi.ArgumentList);
+            CoreService.ValidatePaths(profile.AccountPath, profile.ConfigPath, profile.ReportPath);
+            _profile = profile;
+        }
+        catch (Exception ex)
+        {
+            ScanProgressCard.Visibility = Visibility.Visible;
+            ShowScanError(ex.Message);
+            return;
+        }
+
+        TxtServersSubtitle.Text = s.ServersSubtitle;
         _endpoints.Clear();
         _endpointMap.Clear();
         _bestEndpoint = null;
@@ -1502,99 +1535,36 @@ public partial class MainWindow : FluentWindow
 
         bool gotDone = false;
         bool hasError = false;
-        string scanProto = _selectedProto;
+        bool saveResults = false;
+        string? temporaryProfile = null;
 
         try
         {
-            if (CoreService.ReadAccount(_accountPath) == null)
+            var accountPath = _profile.AccountPath;
+            var registering = !File.Exists(accountPath);
+            if (registering)
             {
                 TxtScanPhase.Text = s.RegisteringAccount;
                 AppendScanLog(s.RegisteringNewAccount);
-                await CoreService.EnsureAccountAsync(_corePath, _accountPath, ct);
+            }
+            await CoreService.EnsureAccountAsync(_corePath, accountPath, ct);
+            if (registering)
+            {
                 await RefreshCoreAndAccountAsync();
-                AppendScanLog(s.AccountSavedLog(_accountPath));
+                AppendScanLog(s.AccountSavedLog(accountPath));
             }
-
-            var psi = new ProcessStartInfo(_corePath)
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-            };
-            psi.ArgumentList.Add("scan");
-            psi.ArgumentList.Add("-stream-json");
-
+            ct.ThrowIfCancellationRequested();
             CoreService.SaveSettings(_settings);
-            var excludedNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (_isAdvancedScanMode)
+            var excludedNodes = ParseExcludedNodes(_profile.ExcludedNodes).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var profilePath = _profile.NeedsCapture ? _profile.NativePath : null;
+            if (_profile.NeedsCapture && string.IsNullOrEmpty(_profile.ConfigPath))
             {
-                var customArgs = SplitCliArgs(TxtCustomFlags.Text);
-                int startIdx = (customArgs.Count > 0 && customArgs[0].Equals("scan", StringComparison.OrdinalIgnoreCase)) ? 1 : 0;
-                bool hasAccount = false;
-                bool hasProto = false;
-
-                for (int i = startIdx; i < customArgs.Count; i++)
-                {
-                    var arg = customArgs[i];
-                    var eqIdx = arg.IndexOf('=');
-                    var flagName = (eqIdx >= 0 ? arg[..eqIdx] : arg).TrimStart('-');
-                    var flagVal = eqIdx >= 0 ? arg[(eqIdx + 1)..] : (i + 1 < customArgs.Count ? customArgs[i + 1] : null);
-
-                    if (flagName.Equals("stream-json", StringComparison.Ordinal))
-                        continue;
-                    if (flagName.Equals("a", StringComparison.Ordinal) ||
-                        flagName.Equals("account", StringComparison.Ordinal))
-                    {
-                        hasAccount = true;
-                    }
-                    if ((flagName.Equals("p", StringComparison.Ordinal) ||
-                         flagName.Equals("proto", StringComparison.Ordinal)) &&
-                        !string.IsNullOrWhiteSpace(flagVal) &&
-                        !flagVal.StartsWith('-'))
-                    {
-                        hasProto = true;
-                        _selectedProto = flagVal;
-                    }
-                    if (flagName.Equals("exclude-node", StringComparison.Ordinal) &&
-                        !string.IsNullOrWhiteSpace(flagVal))
-                    {
-                        foreach (var node in ParseExcludedNodes(flagVal))
-                            excludedNodes.Add(node);
-                    }
-                    psi.ArgumentList.Add(arg);
-                }
-
-                if (!hasProto)
-                    _selectedProto = "wg";
-
-                if (!hasAccount)
-                {
-                    psi.ArgumentList.Add("-a");
-                    psi.ArgumentList.Add(_accountPath);
-                }
+                profilePath = temporaryProfile = Path.Combine(CoreService.AppDataDir, $"{Guid.NewGuid():N}.conf");
+                psi.ArgumentList.Add("-conf");
+                psi.ArgumentList.Add(profilePath);
+                psi.ArgumentList.Add("-conf-type");
+                psi.ArgumentList.Add("native");
             }
-            else
-            {
-                psi.ArgumentList.Add("-a");
-                psi.ArgumentList.Add(_accountPath);
-                psi.ArgumentList.Add("-p");
-                psi.ArgumentList.Add(_selectedProto);
-
-                bool isMasque = _selectedProto.StartsWith("masque", StringComparison.OrdinalIgnoreCase);
-                var nodes = (!isMasque && ChkDme.IsChecked == true) ? ParseExcludedNodes(TxtExcludeNode.Text) : [];
-                foreach (var node in nodes)
-                    excludedNodes.Add(node);
-
-                if (string.Equals(_selectedProto, "awg31", StringComparison.OrdinalIgnoreCase))
-                    _settings.Awg31.AppendCliArgs(psi.ArgumentList);
-                if (ChkPing.IsChecked == true) psi.ArgumentList.Add("-P");
-                if (nodes.Count > 0) { psi.ArgumentList.Add("-exclude-node"); psi.ArgumentList.Add(string.Join(",", nodes)); }
-                if (ChkFull.IsChecked == true) psi.ArgumentList.Add("-f");
-                if (ChkSpeed.IsChecked == true) psi.ArgumentList.Add("-speed");
-            }
-
-            scanProto = _selectedProto;
             AppendScanLog($"$ warpscout {string.Join(' ', psi.ArgumentList)}");
 
             using var proc = Process.Start(psi) ?? throw new InvalidOperationException(s.ScanStartErr);
@@ -1608,7 +1578,7 @@ public partial class MainWindow : FluentWindow
                     var t = line.Trim();
                     if (!string.IsNullOrEmpty(t))
                     {
-                        lock (stderrLines) stderrLines.Add(t);
+                        stderrLines.Add(t);
                         _ = Dispatcher.BeginInvoke(() => AppendScanLog(t));
                     }
                 }
@@ -1663,12 +1633,7 @@ public partial class MainWindow : FluentWindow
                 else if (ev.Event == "done" && ev.Result is { } res)
                 {
                     gotDone = true;
-                    if (!string.IsNullOrWhiteSpace(res.Proto))
-                    {
-                        scanProto = res.Proto;
-                        if (_isAdvancedScanMode)
-                            _selectedProto = res.Proto;
-                    }
+                    if (!string.IsNullOrWhiteSpace(res.Proto)) _profile.Proto = res.Proto;
                     ApplyDoneEndpoints(res);
                     AppendScanLog(s.LogScanDone(res.Working?.Count ?? res.WorkingCount, string.IsNullOrEmpty(res.Best) ? "—" : res.Best, res.Torn?.Count ?? 0));
                 }
@@ -1680,42 +1645,46 @@ public partial class MainWindow : FluentWindow
             }
 
             await Task.WhenAll(proc.WaitForExitAsync(CancellationToken.None), errTask);
-
-            if (!hasError && !_scanStoppedByUser && !gotDone && proc.ExitCode != 0)
+            var completion = CoreService.ScanCompletion(gotDone, _scanStoppedByUser, proc.ExitCode,
+                string.Join(" | ", stderrLines));
+            saveResults = completion.Save;
+            if (!_scanStoppedByUser && !hasError)
             {
-                hasError = true;
-                string errText;
-                lock (stderrLines) errText = string.Join(" | ", stderrLines);
-                ShowScanError(string.IsNullOrEmpty(errText) ? s.ProcessExitedCode(proc.ExitCode) : errText);
-            }
-            else if (!_scanStoppedByUser && gotDone)
-            {
+                if (completion.Error != null) throw new InvalidOperationException(completion.Error);
+                if (_endpoints.Count > 0 && profilePath != null)
+                    _profile.ReadNative(File.ReadAllText(profilePath));
                 PbScan.Value = 100;
                 TxtScanPhase.Text = s.ScanDonePhase(_endpoints.Count);
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (_scanStoppedByUser)
         {
+            saveResults = true;
         }
         catch (Exception ex)
         {
             if (!_scanStoppedByUser)
             {
-                hasError = true;
                 ShowScanError(ex.Message);
+                if (gotDone && _endpoints.Count > 0) TxtScanPhase.Text = s.ScanOutputError;
             }
         }
         finally
         {
+            if (temporaryProfile != null)
+            {
+                try { File.Delete(temporaryProfile); }
+                catch (Exception ex) { AppendScanLog(ex.Message); }
+            }
             _scanProcess = null;
             _scanCts?.Dispose();
             _scanCts = null;
             SetScanControlsEnabled(true);
-            if (_endpoints.Count > 0 && !hasError && (gotDone || _scanStoppedByUser))
+            if (_endpoints.Count > 0 && saveResults)
             {
                 _lastScanTime = DateTimeOffset.Now;
                 UpdateLastScanTimeUI();
-                SaveCurrentScan(scanProto);
+                SaveCurrentScan();
             }
             else if (_endpoints.Count == 0 && ScanErrorBox.Visibility != Visibility.Visible)
             {
@@ -1765,7 +1734,16 @@ public partial class MainWindow : FluentWindow
     internal static int CompareEndpoints(EndpointItem a, EndpointItem b)
     {
         var lossCmp = (a.Loss ?? 0).CompareTo(b.Loss ?? 0);
-        return lossCmp != 0 ? lossCmp : a.EffectivePingMs.CompareTo(b.EffectivePingMs);
+        if (lossCmp != 0) return lossCmp;
+        var pingCmp = a.ShownPing.CompareTo(b.ShownPing);
+        if (pingCmp != 0) return pingCmp;
+        if (a.TunPingMs > 0 && b.TunPingMs > 0)
+        {
+            var raw = (a.PingMs > 0 ? a.PingMs : double.PositiveInfinity)
+                .CompareTo(b.PingMs > 0 ? b.PingMs : double.PositiveInfinity);
+            if (raw != 0) return raw;
+        }
+        return string.CompareOrdinal(a.Endpoint, b.Endpoint);
     }
 
     private void InsertSorted(EndpointItem item)
@@ -1839,7 +1817,7 @@ public partial class MainWindow : FluentWindow
     private void BtnBestDownload_Click(object sender, RoutedEventArgs e)
     {
         var best = _endpoints.FirstOrDefault(x => x.IsBest) ?? _endpoints.FirstOrDefault();
-        if (best != null) ExportConfigFor(best);
+        if (best != null) ShowExportMenu((FrameworkElement)sender, best);
     }
 
     private async void BtnBestProxy_Click(object sender, RoutedEventArgs e)
@@ -1851,35 +1829,52 @@ public partial class MainWindow : FluentWindow
     private void BtnDownloadConf_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Wpf.Ui.Controls.Button btn && btn.Tag is EndpointItem ep)
-            ExportConfigFor(ep);
+            ShowExportMenu(btn, ep);
     }
 
-    private void ExportConfigFor(EndpointItem ep)
+    private void ShowExportMenu(FrameworkElement button, EndpointItem ep)
+    {
+        var profile = _profile;
+        var menu = new System.Windows.Controls.ContextMenu
+        {
+            PlacementTarget = button,
+            Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom
+        };
+        foreach (var format in profile.Formats())
+        {
+            var label = format switch
+            {
+                ConfigFormat.Native => Strings.Instance.NativeProfile + (profile.IsMasque ? " (.json)" : " (.conf)"),
+                ConfigFormat.SingBox => "sing-box",
+                _ when profile.OuterProto.StartsWith("awg") => "Xray (3x-ui)",
+                _ when profile.IsMasque => "Xray (26.10.21+)",
+                _ => "Xray"
+            };
+            var item = new System.Windows.Controls.MenuItem { Header = label };
+            item.Click += (_, _) => ExportConfigFor(ep, profile, format, label);
+            menu.Items.Add(item);
+        }
+        menu.IsOpen = true;
+    }
+
+    private void ExportConfigFor(EndpointItem ep, ScanProfile profile, ConfigFormat format, string label)
     {
         var s = Strings.Instance;
         try
         {
-            var awg31 = string.Equals(_selectedProto, "awg31", StringComparison.OrdinalIgnoreCase)
-                ? GetEffectiveAwg31Options()
-                : null;
-            var confText = CoreService.ExportConfig(_accountPath, ep.Endpoint, _selectedProto, awg31);
-            var isMasque = _selectedProto.StartsWith("masque", StringComparison.OrdinalIgnoreCase);
-            var nodeTag = string.IsNullOrWhiteSpace(ep.Node) ? "warp" : ep.Node;
-            var host = ep.Endpoint.StartsWith('[') && ep.Endpoint.IndexOf(']') is int end and > 1
-                ? ep.Endpoint[1..end]
-                : (ep.Endpoint.LastIndexOf(':') is int colon and > 0 && ep.Endpoint.IndexOf(':') == colon
-                    ? ep.Endpoint[..colon]
-                    : ep.Endpoint);
-            var ipTag = host.Replace(':', '-');
-            var baseName = string.IsNullOrWhiteSpace(ipTag) ? $"warp-{nodeTag}" : $"warp-{nodeTag}-{ipTag}";
+            var confText = profile.Export(ep.Endpoint, format);
+            var ext = profile.IsMasque || format != ConfigFormat.Native ? ".json" : ".conf";
+            var suffix = format switch { ConfigFormat.Xray => "-xray", ConfigFormat.SingBox => "-sing-box", _ => "" };
+            var baseName = Regex.Replace($"warp-{ep.Node}-{profile.Proto}-{ep.Endpoint}", @"[^\w.]+", "-");
             var dlg = new Microsoft.Win32.SaveFileDialog
             {
-                FileName = isMasque ? $"{baseName}.json" : $"{baseName}.conf",
-                DefaultExt = isMasque ? ".json" : ".conf",
-                Filter = isMasque ? "MASQUE Config (*.json)|*.json" : "WireGuard Config (*.conf)|*.conf",
+                FileName = baseName + suffix + ext,
+                DefaultExt = ext,
+                Filter = $"{label}|*{ext}",
             };
-            if (dlg.ShowDialog() == true)
+            if (dlg.ShowDialog(this) == true)
             {
+                CoreService.ValidatePaths(profile.AccountPath, dlg.FileName, profile.ReportPath);
                 File.WriteAllText(dlg.FileName, confText);
                 ShowCoreNotice(false, s.ConfigSavedTitle, dlg.FileName);
             }
@@ -1903,10 +1898,10 @@ public partial class MainWindow : FluentWindow
             StopSocksProcess();
             return;
         }
-        await StartSocksAsync(ep.Endpoint, _selectedProto);
+        await StartSocksAsync(ep.Endpoint, _profile);
     }
 
-    private async Task StartSocksAsync(string endpoint, string proto)
+    private async Task StartSocksAsync(string endpoint, ScanProfile profile)
     {
         var s = Strings.Instance;
         if (string.IsNullOrEmpty(_corePath) || !File.Exists(_corePath))
@@ -1915,33 +1910,18 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
-        Awg31Options? awg31 = null;
-        if (string.Equals(proto, "awg31", StringComparison.OrdinalIgnoreCase))
-        {
-            awg31 = GetEffectiveAwg31Options();
-            if (awg31.FindFirstInvalidRange() is { } badRange)
-            {
-                ShowCoreNotice(true, s.SocksStartErr, s.Awg31InvalidRangeErr(badRange.Flag, badRange.Value));
-                return;
-            }
-        }
-
-        StopSocksProcess();
         try
         {
-            await CoreService.EnsureAccountAsync(_corePath, _accountPath, CancellationToken.None);
             var psi = new ProcessStartInfo(_corePath)
             {
                 UseShellExecute = false,
                 RedirectStandardError = true,
                 CreateNoWindow = true,
             };
-            psi.ArgumentList.Add("socks");
-            psi.ArgumentList.Add("-e"); psi.ArgumentList.Add(endpoint);
-            psi.ArgumentList.Add("-p"); psi.ArgumentList.Add(proto);
-            psi.ArgumentList.Add("-P"); psi.ArgumentList.Add("1080");
-            psi.ArgumentList.Add("-a"); psi.ArgumentList.Add(_accountPath);
-            awg31?.AppendCliArgs(psi.ArgumentList);
+            profile.AppendSocksArgs(psi.ArgumentList, endpoint);
+            CoreService.ValidatePaths(profile.AccountPath);
+            await CoreService.EnsureAccountAsync(_corePath, profile.AccountPath, CancellationToken.None);
+            StopSocksProcess();
 
             var proc = Process.Start(psi) ?? throw new InvalidOperationException(s.SocksStartErr);
             var errTask = proc.StandardError.ReadToEndAsync();
@@ -1956,7 +1936,7 @@ public partial class MainWindow : FluentWindow
 
             _socksProcess = proc;
             _socksEndpoint = endpoint;
-            _socksProto = proto;
+            _socksProto = profile.Chain ? $"{profile.OuterProto} → {profile.Proto}" : profile.Proto;
             UpdateSocksUI(true);
 
             _ = Task.Run(async () =>

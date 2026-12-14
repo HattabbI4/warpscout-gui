@@ -58,7 +58,13 @@ public sealed class Strings : INotifyPropertyChanged
     public string BtnHideLog => T("Скрыть лог", "Hide log");
 
     // Best Server Card
-    public string BtnBestDownload => T("Скачать .conf", "Save .conf");
+    public string BtnBestDownload => T("Сохранить конфиг", "Save config");
+    public string NativeProfile => T("Нативный профиль", "Native profile");
+    public string InvalidProfile => T("Проверьте адрес сервера и параметры профиля.", "Check the server address and profile settings.");
+    public string ProfileNeeded => T("Нужен профиль ядра. Повторите сканирование без -conf или с -conf-type native.", "Core profile required. Scan again without -conf or with -conf-type native.");
+    public string LegacyProfile => T("В истории нет параметров сканирования. Для точного совпадения повторите поиск.", "Scan settings are missing from history. Scan again to match the original profile.");
+    public string ScanOutputError => T("Серверы найдены, но при сохранении произошла ошибка", "Servers found, but saving failed");
+    public string ProtectedFile => T("Выберите другой файл, чтобы не перезаписать данные приложения.", "Choose another file to avoid overwriting application data.");
     public string BtnProxyStart => T("Прокси :1080", "Proxy :1080");
     public string BtnProxyStop => T("Выкл. прокси", "Stop proxy");
     public string BtnAllServers => T("Все серверы", "All servers");
@@ -76,8 +82,8 @@ public sealed class Strings : INotifyPropertyChanged
         $"Active: {summary} · Requires AmneziaWG 3.1 client");
     public string Awg31PaddingTitle => T("Добавление паддинга", "Data packet padding");
     public string Awg31PaddingDesc => T(
-        "Случайные байты внутри каждого пакета с данными (N или MIN-MAX, рекомендуется до 128)",
-        "Random bytes inside every data packet (N or MIN-MAX, keep up to ~128)");
+        "Байты внутри пакета данных (N или MIN-MAX). С версии ядра 0.18 по умолчанию 16–128. Для отключения укажите 0.",
+        "Bytes inside each data packet (N or MIN-MAX). Core 0.18+ defaults to 16–128. Enter 0 to disable.");
     public string Awg31PaddingPlaceholder => T("напр. 16-128", "e.g. 16-128");
     public string Awg31RandomTrailersTitle => T("Случайный хвост", "Random trailers");
     public string Awg31RandomTrailersDesc => T(
@@ -144,7 +150,7 @@ public sealed class Strings : INotifyPropertyChanged
     public string ColLoss => T("Потери", "Loss");
     public string ColSpeed => T("Скорость", "Speed");
     public string ColActions => T("Действия", "Actions");
-    public string BtnRowConf => ".conf";
+    public string BtnRowConf => T("Конфиг", "Config");
     public string EmptyTableInitial => T("Список пуст — запустите сканирование на вкладке «Сканер»", "List is empty — start a scan in the Scanner tab");
     public string BtnGoToScanner => T("Перейти в Сканер", "Go to Scanner");
 

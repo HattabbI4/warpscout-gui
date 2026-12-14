@@ -66,8 +66,8 @@ public sealed class Awg31Options
         }
         if (DisableCookies)
             args.Add("-disable-cookies");
-        if (RandomTrailers)
-            args.Add("-random-trailers");
+        // Since 0.18 the core enables trailers by default, so send both checkbox states.
+        args.Add(RandomTrailers ? "-random-trailers" : "-random-trailers=false");
     }
 
     internal List<string> FormatSummaryParts()
@@ -85,59 +85,7 @@ public sealed class Awg31Options
         return parts;
     }
 
-    internal static Awg31Options ParseFromCliArgs(IReadOnlyList<string> args, int startIdx = 0)
-    {
-        var opts = new Awg31Options();
-        for (int i = Math.Max(0, startIdx); i < args.Count; i++)
-        {
-            var arg = args[i];
-            if (string.IsNullOrEmpty(arg) || !arg.StartsWith('-'))
-                continue;
-
-            var eqIdx = arg.IndexOf('=');
-            var rawName = eqIdx >= 0 ? arg[..eqIdx] : arg;
-            var name = rawName.StartsWith("--", StringComparison.Ordinal)
-                ? rawName[2..]
-                : rawName[1..];
-
-            if (name == "disable-cookies")
-            {
-                opts.DisableCookies = eqIdx < 0 || ParseBoolArg(arg[(eqIdx + 1)..]);
-                continue;
-            }
-            if (name == "random-trailers")
-            {
-                opts.RandomTrailers = eqIdx < 0 || ParseBoolArg(arg[(eqIdx + 1)..]);
-                continue;
-            }
-
-            string? val = null;
-            if (eqIdx >= 0)
-                val = arg[(eqIdx + 1)..].Trim();
-            else if (i + 1 < args.Count && !args[i + 1].StartsWith('-'))
-                val = args[++i].Trim();
-
-            if (val == null)
-                continue;
-
-            switch (name)
-            {
-                case "padding": opts.Padding = val; break;
-                case "rekey-after": opts.RekeyAfter = val; break;
-                case "rekey-timeout": opts.RekeyTimeout = val; break;
-                case "reject-after": opts.RejectAfter = val; break;
-                case "keepalive-timeout": opts.KeepaliveTimeout = val; break;
-                case "max-handshakes": opts.MaxHandshakes = val; break;
-            }
-        }
-        return opts;
-    }
-
-    private static bool ParseBoolArg(string raw)
-    {
-        var v = raw.Trim();
-        return v == "1" || (bool.TryParse(v, out var b) && b);
-    }
+    internal Awg31Options Snapshot() => (Awg31Options)MemberwiseClone();
 }
 
 public sealed class AppSettings
@@ -168,6 +116,9 @@ internal enum CloseAction
 
 public sealed class SavedScan
 {
+    public ScanProfile? Profile { get; set; }
+    internal ScanProfile RestoreProfile(Awg31Options current) =>
+        Profile ?? new ScanProfile { Proto = Proto, Awg31 = current.Snapshot(), Legacy = true };
     public DateTimeOffset ScannedAt { get; set; }
     public string Proto { get; set; } = "";
     public string BestEndpoint { get; set; } = "";
@@ -199,6 +150,7 @@ public sealed class MasqueAccount
 
 public sealed class AccountData
 {
+    [JsonPropertyName("outer")] public AccountData? Outer { get; set; }
     [JsonPropertyName("id")] public string ID { get; set; } = "";
     [JsonPropertyName("token")] public string Token { get; set; } = "";
     [JsonPropertyName("private_key")] public string PrivateKey { get; set; } = "";
@@ -301,7 +253,12 @@ public sealed class EndpointItem : INotifyPropertyChanged
     public string CountryBadge => string.IsNullOrWhiteSpace(Country) ? "CF" : Country;
     public string DisplayLocation => !string.IsNullOrWhiteSpace(City) ? City : (!string.IsNullOrWhiteSpace(Location) ? Location : "Cloudflare");
     public string DisplayNode => string.IsNullOrWhiteSpace(Node) ? "—" : Node;
-    public string DisplayPing => EffectivePingMs < 9999 ? $"{Math.Round(EffectivePingMs)} {Strings.Instance.UnitMs}" : "—";
+    internal double ShownPing => EffectivePingMs < 1
+        ? Math.Round(Math.Round(EffectivePingMs * 1000) / 10, MidpointRounding.AwayFromZero) / 100
+        : Math.Floor(EffectivePingMs);
+    public string DisplayPing => EffectivePingMs >= 9999 ? "—"
+        : ShownPing.ToString(EffectivePingMs < 1 ? "F2" : "F0",
+            Strings.Instance.IsEnglish ? CultureInfo.InvariantCulture : CultureInfo.GetCultureInfo("ru-RU")) + " " + Strings.Instance.UnitMs;
     public System.Windows.Media.Brush PingBrush => EffectivePingMs < 80 ? BrushGreen : (EffectivePingMs < 150 ? BrushAmber : BrushRed);
     public string DisplayLoss => Loss.HasValue ? $"{Math.Round(Loss.Value)}%" : "—";
     public string DisplaySpeed => SpeedMbps > 0
