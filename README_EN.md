@@ -38,6 +38,10 @@
   - Dedicated **Advanced Scanner** tab for passing custom CLI flags directly to `warpscout scan`.
 - **Servers and local proxy.** The live table highlights the best server. Click an address to copy it. The built-in SOCKS5 proxy listens on `127.0.0.1:1080`. You can minimize to the tray and enable a warning when exiting with the proxy running.
 - **Config export.** Choose **Save config** for the best server or **Config** in a table row. Formats include the native profile, Xray (WireGuard, AmneziaWG via 3x-ui, MASQUE H2/H3 with Xray 26.10.21+), and sing-box (WireGuard). As in [warpscout 0.19.0](https://github.com/vernette/warpscout/releases/tag/v0.19.0), the JSON array goes in Xray’s `outbounds` or sing-box’s `endpoints`. Exported files contain private keys.
+- **Multiple servers in one file.** On the Servers tab, check the rows you want and choose **Export**. Pick YAML for Throne / Mihomo or a compatible JSON format for Xray / sing-box. The same menu lets you copy addresses without keys. Profiles follow the table order. Use Mihomo for WARP-in-WARP YAML. Throne 1.4.6 imports separate profiles and drops the link to the outer tunnel.
+  - With `-through`, `-gen-junk` or `-gen-i1`, you can copy addresses while waiting for the core profile. If the scan was interrupted, run it again without `-conf` or with `-conf-type native`.
+  - `Shift` + click a checkbox to select a range, `Ctrl+A` to select all, or `Esc` to clear the selection.
+  - Click a column header to cycle through ascending, descending and original order. Your selection stays until you start a new scan.
 - **Built-in App Auto-Updater:** Checks GitHub Releases for updates, downloads in the background with SHA-256 verification, displays localized release notes, and supports rollback to previous versions (`v0.5.0`+).
 
 ## Screenshots

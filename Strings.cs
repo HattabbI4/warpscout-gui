@@ -62,6 +62,8 @@ public sealed class Strings : INotifyPropertyChanged
     public string NativeProfile => T("Нативный профиль", "Native profile");
     public string InvalidProfile => T("Проверьте адрес сервера и параметры профиля.", "Check the server address and profile settings.");
     public string ProfileNeeded => T("Нужен профиль ядра. Повторите сканирование без -conf или с -conf-type native.", "Core profile required. Scan again without -conf or with -conf-type native.");
+    public string ProfilePending => T("Профиль будет доступен после завершения сканирования.", "The profile will be available when the scan finishes.");
+    public string ExportTableOff => T("При -table-off доступен только нативный профиль отдельного сервера.", "With -table-off, only single-server native profiles are available.");
     public string LegacyProfile => T("В истории нет параметров сканирования. Для точного совпадения повторите поиск.", "Scan settings are missing from history. Scan again to match the original profile.");
     public string ScanOutputError => T("Серверы найдены, но при сохранении произошла ошибка", "Servers found, but saving failed");
     public string ProtectedFile => T("Выберите другой файл, чтобы не перезаписать данные приложения.", "Choose another file to avoid overwriting application data.");
@@ -151,6 +153,14 @@ public sealed class Strings : INotifyPropertyChanged
     public string ColSpeed => T("Скорость", "Speed");
     public string ColActions => T("Действия", "Actions");
     public string BtnRowConf => T("Конфиг", "Config");
+    public string SelectAllServers => T("Выбрать все", "Select all");
+    public string ClearSelection => T("Снять выделение", "Clear selection");
+    public string ExportSelected => T("Экспортировать ▾", "Export ▾");
+    public string SelectedCount(int count) => T($"Выбрано {count}", $"{count} selected");
+    public string CopyAddresses => T("Скопировать адреса", "Copy addresses");
+    public string AddressesCopied(int count) => T($"Скопировано адресов — {count}", $"Copied {count} addresses");
+    public string CopyError => T("Не удалось скопировать адреса", "Could not copy addresses");
+    public string ExportPrivateKeys => T("Файл содержит закрытые ключи", "File contains private keys");
     public string EmptyTableInitial => T("Список пуст — запустите сканирование на вкладке «Сканер»", "List is empty — start a scan in the Scanner tab");
     public string BtnGoToScanner => T("Перейти в Сканер", "Go to Scanner");
 

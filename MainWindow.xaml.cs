@@ -45,6 +45,7 @@ public partial class MainWindow : FluentWindow
     private ScanProfile _profile = new();
     private DateTimeOffset? _lastScanTime;
     private string? _bestEndpoint;
+    private string? _selectionAnchor;
 
     private Process? _scanProcess;
     private CancellationTokenSource? _scanCts;
@@ -1513,6 +1514,7 @@ public partial class MainWindow : FluentWindow
         }
 
         TxtServersSubtitle.Text = s.ServersSubtitle;
+        _selectionAnchor = null;
         _endpoints.Clear();
         _endpointMap.Clear();
         _bestEndpoint = null;
@@ -1693,42 +1695,49 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private void UpsertEndpoint(ScanEndpoint ep, bool refreshFlags = true, bool preserveOrder = false)
+    private void UpsertEndpoint(ScanEndpoint ep)
     {
         if (string.IsNullOrWhiteSpace(ep.Endpoint)) return;
-        if (_endpointMap.TryGetValue(ep.Endpoint, out var existing))
+        if (_endpointMap.TryGetValue(ep.Endpoint, out var item))
         {
-            existing.PingMs = ep.PingMs ?? 0;
-            existing.TunPingMs = ep.TunPingMs ?? 0;
-            existing.Loss = ep.LossPct;
-            existing.SpeedMbps = ep.SpeedMbps ?? 0;
-            if (!preserveOrder)
-            {
-                _endpoints.Remove(existing);
-                InsertSorted(existing);
-            }
+            _endpoints.Remove(item);
+            item.UpdateMeasurements(ep);
         }
         else
         {
-            var item = EndpointItem.FromScanEndpoint(ep, _socksProcess != null && ep.Endpoint == _socksEndpoint);
+            item = EndpointItem.FromScanEndpoint(ep, _socksProcess != null && ep.Endpoint == _socksEndpoint);
             _endpointMap[ep.Endpoint] = item;
-            if (preserveOrder)
-                _endpoints.Add(item);
-            else
-                InsertSorted(item);
         }
-        if (refreshFlags)
-            RefreshBestFlags();
+        InsertSorted(item);
+        RefreshBestFlags();
     }
 
     private void ApplyDoneEndpoints(ScanResult res)
     {
         if (res.Working == null) return;
-        _endpoints.Clear();
-        _endpointMap.Clear();
-        foreach (var w in res.Working)
-            UpsertEndpoint(w, refreshFlags: false, preserveOrder: true);
+        ReplaceResults(_endpoints, _endpointMap, res.Working, _socksProcess == null ? null : _socksEndpoint);
         RefreshBestFlags(res.Best ?? "");
+    }
+
+    internal static void ReplaceResults(IList<EndpointItem> rows, Dictionary<string, EndpointItem> index,
+        IEnumerable<ScanEndpoint> working, string? proxy)
+    {
+        var marked = rows.Where(row => row.IsMarked).Select(row => row.Endpoint).ToHashSet(index.Comparer);
+        rows.Clear();
+        index.Clear();
+        foreach (var ep in working)
+        {
+            if (string.IsNullOrWhiteSpace(ep.Endpoint)) continue;
+            if (index.TryGetValue(ep.Endpoint, out var existing))
+            {
+                existing.UpdateMeasurements(ep);
+                continue;
+            }
+            var item = EndpointItem.FromScanEndpoint(ep, ep.Endpoint == proxy);
+            item.IsMarked = marked.Contains(ep.Endpoint);
+            index.Add(ep.Endpoint, item);
+            rows.Add(item);
+        }
     }
 
     internal static int CompareEndpoints(EndpointItem a, EndpointItem b)
@@ -1760,9 +1769,14 @@ public partial class MainWindow : FluentWindow
         if (explicitBest != null)
             _bestEndpoint = string.IsNullOrWhiteSpace(explicitBest) ? null : explicitBest;
         var hasExplicitBest = !string.IsNullOrEmpty(_bestEndpoint) && _endpoints.Any(x => x.Endpoint == _bestEndpoint);
+        int marked = 0;
         for (int i = 0; i < _endpoints.Count; i++)
+        {
             _endpoints[i].IsBest = hasExplicitBest ? _endpoints[i].Endpoint == _bestEndpoint : i == 0;
+            if (_endpoints[i].IsMarked) marked++;
+        }
 
+        UpdateSelection(marked);
         bool hasEndpoints = _endpoints.Count > 0;
         GridEndpoints.Visibility = hasEndpoints ? Visibility.Visible : Visibility.Collapsed;
         EmptyTablePanel.Visibility = hasEndpoints ? Visibility.Collapsed : Visibility.Visible;
@@ -1832,42 +1846,141 @@ public partial class MainWindow : FluentWindow
             ShowExportMenu(btn, ep);
     }
 
-    private void ShowExportMenu(FrameworkElement button, EndpointItem ep)
+    private void GridEndpoints_Sorting(object sender, DataGridSortingEventArgs e)
     {
+        e.Handled = true;
+        ListSortDirection? direction = e.Column.SortDirection switch
+        {
+            null => ListSortDirection.Ascending,
+            ListSortDirection.Ascending => ListSortDirection.Descending,
+            _ => null
+        };
+        var column = e.Column.SortMemberPath;
+        var view = (System.Windows.Data.ListCollectionView)System.Windows.Data.CollectionViewSource.GetDefaultView(_endpoints);
+        view.CustomSort = direction == null ? null : Comparer<EndpointItem>.Create((a, b) =>
+            EndpointItem.CompareColumn(a, b, column, direction == ListSortDirection.Descending));
+        foreach (var other in GridEndpoints.Columns)
+            other.SortDirection = other == e.Column ? direction : null;
+    }
+
+    private void UpdateSelection(int count)
+    {
+        ChkAllServers.IsChecked = count == 0 ? false : count == _endpoints.Count ? true : null;
+        SelectionBar.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (count > 0) TxtSelectedCount.Text = Strings.Instance.SelectedCount(count);
+    }
+
+    private void MarkServer_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: EndpointItem row }) return;
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) && _selectionAnchor != null &&
+            _endpointMap.TryGetValue(_selectionAnchor, out var anchor))
+        {
+            MarkRange(GridEndpoints.Items, anchor, row);
+        }
+        else _selectionAnchor = row.Endpoint;
+        UpdateSelection(_endpoints.Count(item => item.IsMarked));
+    }
+
+    internal static void MarkRange(System.Windows.Data.CollectionView view, EndpointItem anchor, EndpointItem row)
+    {
+        int from = view.IndexOf(anchor), to = view.IndexOf(row);
+        if (from < 0 || to < 0) return;
+        for (int i = Math.Min(from, to); i <= Math.Max(from, to); i++)
+            ((EndpointItem)view.GetItemAt(i)).IsMarked = row.IsMarked;
+    }
+
+    private void MarkAll(bool marked)
+    {
+        foreach (var row in _endpoints) row.IsMarked = marked;
+        _selectionAnchor = null;
+        UpdateSelection(marked ? _endpoints.Count : 0);
+    }
+
+    private void SelectAll_Click(object sender, RoutedEventArgs e) =>
+        MarkAll(sender != ChkAllServers || _endpoints.Any(row => !row.IsMarked));
+
+    private void ClearSelection_Click(object sender, RoutedEventArgs e) => MarkAll(false);
+
+    protected override void OnPreviewKeyDown(System.Windows.Input.KeyEventArgs e)
+    {
+        base.OnPreviewKeyDown(e);
+        if (e.Handled || !PageServers.IsVisible || !MainWorkspace.IsHitTestVisible) return;
+        if (e.Key == Key.A && Keyboard.Modifiers == ModifierKeys.Control) MarkAll(true);
+        else if (e.Key == Key.Escape && SelectionBar.IsVisible) MarkAll(false);
+        else return;
+        e.Handled = true;
+    }
+
+    private void ExportSelected_Click(object sender, RoutedEventArgs e) => ShowExportMenu((FrameworkElement)sender);
+
+    private void ShowExportMenu(FrameworkElement button, EndpointItem? single = null)
+    {
+        EndpointItem[] rows = single == null ? GridEndpoints.Items.Cast<EndpointItem>().Where(row => row.IsMarked).ToArray() : [single];
+        if (rows.Length == 0) return;
         var profile = _profile;
+        var s = Strings.Instance;
         var menu = new System.Windows.Controls.ContextMenu
         {
             PlacementTarget = button,
             Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom
         };
-        foreach (var format in profile.Formats())
+        foreach (var format in profile.Formats(single == null))
         {
             var label = format switch
             {
-                ConfigFormat.Native => Strings.Instance.NativeProfile + (profile.IsMasque ? " (.json)" : " (.conf)"),
+                ConfigFormat.Native => s.NativeProfile + (profile.IsMasque ? " (.json)" : " (.conf)"),
+                ConfigFormat.Mihomo => profile.YamlLabel,
                 ConfigFormat.SingBox => "sing-box",
                 _ when profile.OuterProto.StartsWith("awg") => "Xray (3x-ui)",
                 _ when profile.IsMasque => "Xray (26.10.21+)",
                 _ => "Xray"
             };
             var item = new System.Windows.Controls.MenuItem { Header = label };
-            item.Click += (_, _) => ExportConfigFor(ep, profile, format, label);
+            item.Click += (_, _) => ExportConfigFor(profile, format, label, single, rows);
             menu.Items.Add(item);
+        }
+        if (menu.Items.Count == 0)
+        {
+            var pending = _scanCts != null && !_scanStoppedByUser &&
+                (string.IsNullOrEmpty(profile.ConfigPath) || profile.NativePath != null);
+            menu.Items.Add(new System.Windows.Controls.MenuItem
+            {
+                IsEnabled = false,
+                Header = !profile.AwaitingProfile ? s.ExportTableOff : pending ? s.ProfilePending : s.ProfileNeeded
+            });
+        }
+        if (single == null || profile.AwaitingProfile)
+        {
+            menu.Items.Add(new System.Windows.Controls.Separator());
+            var copy = new System.Windows.Controls.MenuItem { Header = s.CopyAddresses };
+            copy.Click += (_, _) =>
+            {
+                try
+                {
+                    System.Windows.Clipboard.SetText(string.Join(Environment.NewLine, rows.Select(row => row.Endpoint)));
+                    TxtServersSubtitle.Text = s.AddressesCopied(rows.Length);
+                }
+                catch (ExternalException ex) { ShowCoreNotice(true, s.CopyError, ex.Message); }
+            };
+            menu.Items.Add(copy);
         }
         menu.IsOpen = true;
     }
 
-    private void ExportConfigFor(EndpointItem ep, ScanProfile profile, ConfigFormat format, string label)
+    private void ExportConfigFor(ScanProfile profile, ConfigFormat format, string label, EndpointItem? single, EndpointItem[] rows)
     {
         var s = Strings.Instance;
         try
         {
-            var confText = profile.Export(ep.Endpoint, format);
-            var ext = profile.IsMasque || format != ConfigFormat.Native ? ".json" : ".conf";
+            var ext = format == ConfigFormat.Mihomo ? ".yaml" :
+                profile.IsMasque || format != ConfigFormat.Native ? ".json" : ".conf";
             var suffix = format switch { ConfigFormat.Xray => "-xray", ConfigFormat.SingBox => "-sing-box", _ => "" };
-            var baseName = Regex.Replace($"warp-{ep.Node}-{profile.Proto}-{ep.Endpoint}", @"[^\w.]+", "-");
+            var baseName = single == null ? $"warpscout-{profile.Proto}-{rows.Length}-servers" :
+                Regex.Replace($"warp-{single.Node}-{profile.Proto}-{single.Endpoint}", @"[^\w.]+", "-");
             var dlg = new Microsoft.Win32.SaveFileDialog
             {
+                Title = $"{label} · {s.ExportPrivateKeys}",
                 FileName = baseName + suffix + ext,
                 DefaultExt = ext,
                 Filter = $"{label}|*{ext}",
@@ -1875,7 +1988,8 @@ public partial class MainWindow : FluentWindow
             if (dlg.ShowDialog(this) == true)
             {
                 CoreService.ValidatePaths(profile.AccountPath, dlg.FileName, profile.ReportPath);
-                File.WriteAllText(dlg.FileName, confText);
+                var confText = single == null ? profile.Export(rows, format) : profile.Export(single.Endpoint, format);
+                CoreService.SaveConfig(dlg.FileName, confText);
                 ShowCoreNotice(false, s.ConfigSavedTitle, dlg.FileName);
             }
         }

@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace WarpscoutGui;
 
-internal enum ConfigFormat { Native, Xray, SingBox }
+internal enum ConfigFormat { Native, Mihomo, Xray, SingBox }
 
 public sealed class ScanProfile
 {
@@ -23,6 +23,8 @@ public sealed class ScanProfile
     internal string OuterProto => Options.GetValueOrDefault("outer-proto", Proto);
     internal bool IsMasque => !Chain && Proto is "masque" or "masque-h2";
     internal bool NeedsCapture => Chain || Enabled("gen-junk") || Options.ContainsKey("gen-i1");
+    internal bool AwaitingProfile => NeedsCapture && Interfaces == null;
+    internal string YamlLabel => Chain ? "Mihomo (.yaml)" : "Throne / Mihomo (.yaml)";
     internal string[] Dns => Enabled("no-dns") ? [] :
         Options.GetValueOrDefault("dns", Enabled("ipv6") ? "2606:4700:4700::1111,2606:4700:4700::1001" : "1.1.1.1,1.0.0.1")
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -138,10 +140,13 @@ public sealed class ScanProfile
         }
     }
 
-    internal IEnumerable<ConfigFormat> Formats()
+    internal IEnumerable<ConfigFormat> Formats(bool batch = false)
     {
-        yield return ConfigFormat.Native;
-        if (Enabled("table-off") || (Chain && Proto != "wg")) yield break;
+        if (AwaitingProfile) yield break;
+        if (!batch) yield return ConfigFormat.Native;
+        if (Enabled("table-off")) yield break;
+        if (batch) yield return ConfigFormat.Mihomo;
+        if (Chain && Proto != "wg") yield break;
         yield return ConfigFormat.Xray;
         if (Proto == "wg" && OuterProto == "wg" && !Options.ContainsKey("dns"))
             yield return ConfigFormat.SingBox;
@@ -180,7 +185,6 @@ public sealed class ScanProfile
 
     private Dictionary<string, string> InterfaceFields(AccountData account)
     {
-        if (NeedsCapture) throw new InvalidOperationException(Strings.Instance.ProfileNeeded);
         bool v6 = Enabled("ipv6");
         var ip = v6 ? account.IPv6 : string.IsNullOrWhiteSpace(account.IPv4) ? "172.16.0.2" : account.IPv4;
         if (string.IsNullOrWhiteSpace(ip)) throw Invalid();
@@ -227,58 +231,130 @@ public sealed class ScanProfile
 
     private static InvalidOperationException Invalid() => new(Strings.Instance.InvalidProfile);
 
+    private AccountData ExportAccount(ConfigFormat format, bool batch)
+    {
+        if (AwaitingProfile) throw new InvalidOperationException(Strings.Instance.ProfileNeeded);
+        if (!Formats(batch).Contains(format) || (Interfaces != null && Interfaces.Count != (Chain ? 2 : 1)))
+            throw Invalid();
+        return CoreService.ReadAccount(AccountPath) ?? throw new InvalidOperationException(Strings.Instance.AccountMissingErr);
+    }
+
+    private Dictionary<string, string> WireGuardFields(AccountData account, bool outer)
+    {
+        var keys = outer ? account.Outer : account;
+        if (string.IsNullOrWhiteSpace(keys?.PrivateKey) || string.IsNullOrWhiteSpace(keys.PeerPublicKey))
+            throw new InvalidOperationException(Strings.Instance.AccountMissingErr);
+        // Keep keys and selected endpoints out of the saved profile.
+        var fields = Interfaces == null ? InterfaceFields(account)
+            : new Dictionary<string, string>(outer ? Interfaces[0] : Interfaces[^1]);
+        fields["PrivateKey"] = keys.PrivateKey;
+        fields["PublicKey"] = keys.PeerPublicKey;
+        return fields;
+    }
+
     internal string Export(string endpoint, ConfigFormat format)
     {
-        if (!Formats().Contains(format)) throw Invalid();
-        var account = CoreService.ReadAccount(AccountPath) ?? throw new InvalidOperationException(Strings.Instance.AccountMissingErr);
+        var account = ExportAccount(format, batch: false);
+        if (format != ConfigFormat.Native) return ExportClients(account, format, [(endpoint, null)]);
+        if (IsMasque)
+            return CoreService.RenderMasque(account.Masque ?? throw new InvalidOperationException(Strings.Instance.MasqueMissingErr),
+                endpoint, Proto);
+
+        var fields = WireGuardFields(account, false);
+        fields["Endpoint"] = endpoint;
+        if (!Chain) return Native(fields);
+        return "# WARP-in-WARP: split into outer and inner interfaces before use.\r\n" +
+            Native(WireGuardFields(account, true)) + Environment.NewLine + Native(fields);
+    }
+
+    internal string Export(IReadOnlyList<EndpointItem> servers, ConfigFormat format)
+    {
+        if (servers.Count == 0) throw Invalid();
+        var account = ExportAccount(format, batch: true);
+        return ExportClients(account, format, servers.Select((row, i) =>
+        {
+            var location = string.Join(" ", new[] { row.Country, row.Node }.Where(s => !string.IsNullOrWhiteSpace(s)));
+            return (row.Endpoint, (string?)$"WARP {(location.Length == 0 ? row.Endpoint : location)} {i + 1:D2}");
+        }));
+    }
+
+    private string ExportClients(AccountData account, ConfigFormat format, IEnumerable<(string Endpoint, string? Name)> servers)
+    {
         var entries = new List<Dictionary<string, object>>();
         if (IsMasque)
         {
             var m = account.Masque ?? throw new InvalidOperationException(Strings.Instance.MasqueMissingErr);
-            if (format == ConfigFormat.Native) return CoreService.RenderMasque(m, endpoint, Proto);
-            var ip = Enabled("ipv6") ? m.IPv6 : m.IPv4;
-            if (string.IsNullOrWhiteSpace(ip) || string.IsNullOrWhiteSpace(m.PrivateKey) || string.IsNullOrWhiteSpace(m.PeerPublicKey))
-                throw Invalid();
-            var (host, port) = SplitEndpoint(endpoint);
-            bool h2 = Proto == "masque-h2";
-            var settings = new Dictionary<string, object> { ["address"] = host, ["port"] = port };
-            if (Dns.Length > 0) settings["remoteDNS"] = Dns;
-            entries.Add(new()
-            {
-                ["tag"] = h2 ? "MASQUE H2 WARP" : "MASQUE H3 WARP", ["protocol"] = "masque", ["settings"] = settings,
-                ["streamSettings"] = new
-                {
-                    method = "masque", security = "tls",
-                    tlsSettings = new { serverName = Options.GetValueOrDefault("masque-sni", "consumer-masque.cloudflareclient.com"), alpn = new[] { h2 ? "h2" : "h3" } },
-                    masqueSettings = new { warp = new { privateKey = m.PrivateKey, publicKey = m.PeerPublicKey, address = new[] { ip } } }
-                }
-            });
+            foreach (var (endpoint, name) in servers) entries.Add(Masque(m, endpoint, format, name));
         }
         else
         {
-            var sections = Interfaces ?? [InterfaceFields(account)];
-            if (sections.Count != (Chain ? 2 : 1)) throw Invalid();
-            var native = new List<string>();
-            for (int i = 0; i < sections.Count; i++)
+            string? via = null;
+            if (Chain)
             {
-                bool outer = Chain && i == 0;
-                var keys = outer ? account.Outer : account;
-                if (string.IsNullOrWhiteSpace(keys?.PrivateKey) || string.IsNullOrWhiteSpace(keys.PeerPublicKey))
-                    throw new InvalidOperationException(Strings.Instance.AccountMissingErr);
-                // Never put keys or the selected endpoint back into saved scan data.
-                var fields = new Dictionary<string, string>(sections[i])
-                {
-                    ["PrivateKey"] = keys.PrivateKey, ["PublicKey"] = keys.PeerPublicKey,
-                    ["Endpoint"] = outer ? sections[i]["Endpoint"] : endpoint
-                };
-                if (format == ConfigFormat.Native) native.Add(Native(fields));
-                else entries.Add(WireGuard(fields, format, entries.FirstOrDefault()?["tag"] as string));
+                var outer = WireGuard(WireGuardFields(account, true), format, null, null);
+                via = (string)outer[format == ConfigFormat.Mihomo ? "name" : "tag"];
+                entries.Add(outer);
             }
-            if (format == ConfigFormat.Native)
-                return (Chain ? "# WARP-in-WARP: split into outer and inner interfaces before use.\r\n" : "")
-                    + string.Join(Environment.NewLine, native);
+            var fields = WireGuardFields(account, false);
+            foreach (var (endpoint, name) in servers)
+            {
+                fields["Endpoint"] = endpoint;
+                entries.Add(WireGuard(fields, format, via, name));
+            }
+        }
+        if (format == ConfigFormat.Mihomo)
+        {
+            // JSON objects are YAML flow mappings. Keep the proxies header for Clash subscription detection.
+            return "proxies:\n" + string.Concat(entries.Select(entry => "  - " + JsonSerializer.Serialize(entry) + "\n"));
         }
         return JsonSerializer.Serialize(entries, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private Dictionary<string, object> Masque(MasqueAccount m, string endpoint, ConfigFormat format, string? name)
+    {
+        var ip = Enabled("ipv6") ? m.IPv6 : m.IPv4;
+        if (string.IsNullOrWhiteSpace(ip) || string.IsNullOrWhiteSpace(m.PrivateKey) || string.IsNullOrWhiteSpace(m.PeerPublicKey))
+            throw Invalid();
+        var (host, port) = SplitEndpoint(endpoint);
+        bool h2 = Proto == "masque-h2";
+        var sni = Options.GetValueOrDefault("masque-sni", "consumer-masque.cloudflareclient.com");
+        if (format == ConfigFormat.Mihomo)
+        {
+            if (!System.Security.Cryptography.PemEncoding.TryFind(m.PeerPublicKey, out var pem)) throw Invalid();
+            var proxy = new Dictionary<string, object>
+            {
+                ["name"] = name!, ["type"] = "masque", ["server"] = host, ["port"] = port,
+                ["sni"] = sni, ["private-key"] = m.PrivateKey,
+                ["public-key"] = Convert.ToBase64String(Convert.FromBase64String(m.PeerPublicKey[pem.Base64Data])),
+                [Enabled("ipv6") ? "ipv6" : "ip"] = ip
+            };
+            if (h2) proxy["network"] = "h2";
+            if (Options.TryGetValue("mtu", out var mtu) && mtu != "0") proxy["mtu"] = int.Parse(mtu);
+            return MihomoOptions(proxy, Dns);
+        }
+        var settings = new Dictionary<string, object> { ["address"] = host, ["port"] = port };
+        if (Dns.Length > 0) settings["remoteDNS"] = Dns;
+        return new()
+        {
+            ["tag"] = name ?? (h2 ? "MASQUE H2 WARP" : "MASQUE H3 WARP"), ["protocol"] = "masque", ["settings"] = settings,
+            ["streamSettings"] = new
+            {
+                method = "masque", security = "tls",
+                tlsSettings = new { serverName = sni, alpn = new[] { h2 ? "h2" : "h3" } },
+                masqueSettings = new { warp = new { privateKey = m.PrivateKey, publicKey = m.PeerPublicKey, address = new[] { ip } } }
+            }
+        };
+    }
+
+    private static Dictionary<string, object> MihomoOptions(Dictionary<string, object> proxy, string[] dns)
+    {
+        proxy["udp"] = true;
+        if (dns.Length > 0)
+        {
+            proxy["remote-dns-resolve"] = true;
+            proxy["dns"] = dns;
+        }
+        return proxy;
     }
 
     private static (string Host, int Port) SplitEndpoint(string endpoint)
@@ -287,10 +363,10 @@ public sealed class ScanProfile
         return (ep.Address.ToString(), ep.Port);
     }
 
-    private Dictionary<string, object> WireGuard(Dictionary<string, string> f, ConfigFormat format, string? outer)
+    private Dictionary<string, object> WireGuard(Dictionary<string, string> f, ConfigFormat format, string? outer, string? name)
     {
         bool awg = f.ContainsKey("Jc");
-        var tag = (awg ? "AWG WARP" : "WG WARP") + (!Chain ? "" : outer == null ? " OUTER" : "-in-WARP");
+        var tag = name ?? (awg ? "AWG WARP" : "WG WARP") + (!Chain ? "" : outer == null ? " OUTER" : "-in-WARP");
         var address = new[] { f["Address"] };
         var allowed = new[] { f["AllowedIPs"] };
         var mtu = int.Parse(f.GetValueOrDefault("MTU", "1280"));
@@ -308,30 +384,65 @@ public sealed class ScanProfile
             if (outer != null) entry["detour"] = outer;
             return entry;
         }
+        var dns = f.GetValueOrDefault("DNS", "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (format == ConfigFormat.Mihomo)
+        {
+            var peer = new Dictionary<string, object>
+            {
+                ["server"] = host, ["port"] = port, ["public-key"] = f["PublicKey"],
+                ["allowed-ips"] = allowed, ["persistent-keepalive"] = keepAlive
+            };
+            var proxy = new Dictionary<string, object>
+            {
+                ["name"] = tag, ["type"] = "wireguard", ["private-key"] = f["PrivateKey"],
+                [f["Address"].Contains(':') ? "ipv6" : "ip"] = f["Address"].Split('/')[0],
+                ["peers"] = new[] { peer }, ["persistent-keepalive"] = keepAlive
+            };
+            if (f.ContainsKey("MTU")) proxy["mtu"] = mtu;
+            if (outer != null) proxy["dialer-proxy"] = outer;
+            if (awg)
+            {
+                var options = new Dictionary<string, object>();
+                if ((outer == null ? OuterProto : Proto) == "awg31") options["version"] = 3;
+                AddAwg(options, f, true);
+                proxy["amnezia-wg-option"] = options;
+            }
+            return MihomoOptions(proxy, dns);
+        }
         var settings = new Dictionary<string, object>
         {
             ["secretKey"] = f["PrivateKey"], ["address"] = address, ["mtu"] = mtu,
             ["peers"] = new[] { new { publicKey = f["PublicKey"], endpoint = f["Endpoint"], allowedIPs = allowed, keepAlive } }
         };
-        if (awg)
-        {
-            foreach (var name in new[] { "Jc", "Jmin", "Jmax" }) settings[name.ToLowerInvariant()] = int.Parse(f[name]);
-            for (int i = 1; i <= 4; i++)
-            {
-                settings["s" + i] = 0;
-                settings["h" + i] = i.ToString();
-            }
-            if (f.TryGetValue("I1", out var i1)) settings["i1"] = i1;
-            foreach (var (_, name, _) in Awg31.GetRangeFields())
-                if (f.TryGetValue(name, out var value)) settings[char.ToLowerInvariant(name[0]) + name[1..]] = value;
-            settings["randomTrailers"] = f.GetValueOrDefault("RandomTrailers") == "on";
-            settings["disableCookies"] = f.GetValueOrDefault("DisableCookies") == "on";
-        }
-        else if (f.TryGetValue("DNS", out var dns))
-            settings["remoteDNS"] = dns.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (awg) AddAwg(settings, f, false);
+        else if (dns.Length > 0) settings["remoteDNS"] = dns;
         entry["protocol"] = awg ? "amneziawg" : "wireguard";
         entry["settings"] = settings;
         if (outer != null) entry["streamSettings"] = new { sockopt = new { dialerProxy = outer } };
         return entry;
+    }
+
+    private void AddAwg(Dictionary<string, object> settings, Dictionary<string, string> f, bool mihomo)
+    {
+        foreach (var name in new[] { "Jc", "Jmin", "Jmax" }) settings[name.ToLowerInvariant()] = int.Parse(f[name]);
+        for (int i = 1; i <= 4; i++)
+        {
+            if (!mihomo || i <= 2) settings["s" + i] = 0;
+            settings["h" + i] = mihomo ? i : i.ToString();
+        }
+        if (f.TryGetValue("I1", out var i1)) settings["i1"] = i1;
+        foreach (var (_, name, _) in Awg31.GetRangeFields())
+            if (f.TryGetValue(name, out var value))
+                settings[(mihomo ? JsonNamingPolicy.KebabCaseLower : JsonNamingPolicy.CamelCase).ConvertName(name)] = value;
+        if (mihomo)
+        {
+            if (f.GetValueOrDefault("RandomTrailers") == "on") settings["random-trailers"] = true;
+            if (f.GetValueOrDefault("DisableCookies") == "on") settings["disable-cookies"] = true;
+        }
+        else
+        {
+            settings["randomTrailers"] = f.GetValueOrDefault("RandomTrailers") == "on";
+            settings["disableCookies"] = f.GetValueOrDefault("DisableCookies") == "on";
+        }
     }
 }

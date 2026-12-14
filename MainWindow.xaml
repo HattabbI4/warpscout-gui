@@ -974,6 +974,7 @@
                         <Grid MaxWidth="1000" HorizontalAlignment="Stretch">
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                                 <RowDefinition Height="*" />
                             </Grid.RowDefinitions>
 
@@ -1023,7 +1024,25 @@
                                            Click="BtnScan_Click" />
                             </Grid>
 
-                            <Border Grid.Row="1"
+                            <Border x:Name="SelectionBar" Grid.Row="1" Visibility="Collapsed" Margin="0,0,0,10"
+                                    Background="{DynamicResource CardBackground}" CornerRadius="6" Padding="12,7">
+                                <DockPanel>
+                                    <ui:Button DockPanel.Dock="Right" Appearance="Primary" Height="32" Padding="12,0"
+                                               Icon="{ui:SymbolIcon ArrowDownload16}"
+                                               Content="{Binding ExportSelected, Source={x:Static local:Strings.Instance}}"
+                                               Click="ExportSelected_Click" />
+                                    <TextBlock x:Name="TxtSelectedCount" FontWeight="SemiBold" VerticalAlignment="Center"
+                                               AutomationProperties.LiveSetting="Polite" Margin="0,0,12,0" />
+                                    <ui:Button Appearance="Transparent" Padding="8,0" Height="32"
+                                               Content="{Binding SelectAllServers, Source={x:Static local:Strings.Instance}}"
+                                               Click="SelectAll_Click" />
+                                    <ui:Button Appearance="Transparent" Padding="8,0" Height="32" HorizontalAlignment="Left"
+                                               Content="{Binding ClearSelection, Source={x:Static local:Strings.Instance}}"
+                                               Click="ClearSelection_Click" />
+                                </DockPanel>
+                            </Border>
+
+                            <Border Grid.Row="2"
                                     VerticalAlignment="Top"
                                     Background="{DynamicResource CardBackground}"
                                     BorderBrush="{DynamicResource CardBorderBrush}"
@@ -1042,6 +1061,7 @@
                                               HorizontalScrollBarVisibility="Auto"
                                               HorizontalGridLinesBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
                                               SelectionMode="Single"
+                                              Sorting="GridEndpoints_Sorting"
                                               Background="Transparent"
                                               BorderThickness="0"
                                               RowHeight="44">
@@ -1075,6 +1095,9 @@
                                                     <Trigger Property="IsMouseOver" Value="True">
                                                         <Setter Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
                                                     </Trigger>
+                                                    <DataTrigger Binding="{Binding IsMarked}" Value="True">
+                                                        <Setter Property="Background" Value="{DynamicResource ControlFillColorDefaultBrush}" />
+                                                    </DataTrigger>
                                                 </Style.Triggers>
                                             </Style>
                                         </DataGrid.RowStyle>
@@ -1095,7 +1118,21 @@
                                             </Style>
                                         </DataGrid.CellStyle>
                                         <DataGrid.Columns>
-                                            <DataGridTemplateColumn Header="{Binding ColLocation, Source={x:Static local:Strings.Instance}}" Width="*" MinWidth="132">
+                                            <DataGridTemplateColumn Width="40" CanUserSort="False" CanUserReorder="False">
+                                                <DataGridTemplateColumn.Header>
+                                                    <CheckBox x:Name="ChkAllServers" MinWidth="0" Padding="0" Click="SelectAll_Click"
+                                                              AutomationProperties.Name="{Binding SelectAllServers, Source={x:Static local:Strings.Instance}}"
+                                                              ToolTip="{Binding SelectAllServers, Source={x:Static local:Strings.Instance}}" />
+                                                </DataGridTemplateColumn.Header>
+                                                <DataGridTemplateColumn.CellTemplate>
+                                                    <DataTemplate>
+                                                        <CheckBox MinWidth="0" Padding="0" HorizontalAlignment="Center"
+                                                                  IsChecked="{Binding IsMarked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                  AutomationProperties.Name="{Binding Endpoint}" Click="MarkServer_Click" />
+                                                    </DataTemplate>
+                                                </DataGridTemplateColumn.CellTemplate>
+                                            </DataGridTemplateColumn>
+                                            <DataGridTemplateColumn SortMemberPath="Location" Header="{Binding ColLocation, Source={x:Static local:Strings.Instance}}" Width="*" MinWidth="110">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
                                                         <Grid Margin="2,0" VerticalAlignment="Center">
@@ -1134,7 +1171,7 @@
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
 
-                                            <DataGridTemplateColumn Header="{Binding ColNode, Source={x:Static local:Strings.Instance}}" Width="48">
+                                            <DataGridTemplateColumn SortMemberPath="Node" Header="{Binding ColNode, Source={x:Static local:Strings.Instance}}" Width="56">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
                                                         <Border Background="{DynamicResource ControlFillColorDefaultBrush}"
@@ -1149,7 +1186,7 @@
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
 
-                                            <DataGridTemplateColumn Header="{Binding ColEndpoint, Source={x:Static local:Strings.Instance}}" Width="188">
+                                            <DataGridTemplateColumn SortMemberPath="Endpoint" Header="{Binding ColEndpoint, Source={x:Static local:Strings.Instance}}" Width="Auto" MinWidth="188">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
                                                         <ui:Button Content="{Binding Endpoint}"
@@ -1164,7 +1201,7 @@
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
 
-                                            <DataGridTemplateColumn Header="{Binding ColPing, Source={x:Static local:Strings.Instance}}" Width="56"
+                                            <DataGridTemplateColumn SortMemberPath="Ping" Header="{Binding ColPing, Source={x:Static local:Strings.Instance}}" Width="66"
                                                                     HeaderStyle="{StaticResource RightEndpointColHeaderStyle}">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
@@ -1179,7 +1216,7 @@
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
 
-                                            <DataGridTemplateColumn Header="{Binding ColLoss, Source={x:Static local:Strings.Instance}}" Width="60"
+                                            <DataGridTemplateColumn SortMemberPath="Loss" Header="{Binding ColLoss, Source={x:Static local:Strings.Instance}}" Width="68"
                                                                     HeaderStyle="{StaticResource RightEndpointColHeaderStyle}">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
@@ -1194,7 +1231,7 @@
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
 
-                                            <DataGridTemplateColumn Header="{Binding ColSpeed, Source={x:Static local:Strings.Instance}}" Width="106"
+                                            <DataGridTemplateColumn SortMemberPath="Speed" Header="{Binding ColSpeed, Source={x:Static local:Strings.Instance}}" Width="Auto" MinWidth="106"
                                                                     HeaderStyle="{StaticResource RightEndpointColHeaderStyle}">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
@@ -1209,7 +1246,7 @@
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
 
-                                            <DataGridTemplateColumn Header="{Binding ColActions, Source={x:Static local:Strings.Instance}}" Width="Auto" MinWidth="196">
+                                            <DataGridTemplateColumn CanUserSort="False" Header="{Binding ColActions, Source={x:Static local:Strings.Instance}}" Width="Auto" MinWidth="196">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
                                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">

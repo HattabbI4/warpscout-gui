@@ -70,6 +70,170 @@ public sealed class WarpscoutTests : IDisposable
 
     // --- CoreService tests ---
 
+    [Theory]
+    [InlineData((int)ConfigFormat.Mihomo)]
+    [InlineData((int)ConfigFormat.Xray)]
+    [InlineData((int)ConfigFormat.SingBox)]
+    public void BatchExport_PreservesOrderAndUniqueNamesForOneHundredPorts(int formatValue)
+    {
+        var format = (ConfigFormat)formatValue;
+        var profile = ScanProfile.FromArguments("wg", ["-a", WriteValidAccount()]);
+        var rows = Enumerable.Range(1, 100).Reverse().Select(port => new EndpointItem
+        {
+            Country = "DE", Node = "FRA", Endpoint = $"192.0.2.1:{port}"
+        }).ToArray();
+        var output = profile.Export(rows, format);
+        using var doc = format == ConfigFormat.Mihomo ? ParseProxies(output) : JsonDocument.Parse(output);
+        var entries = doc.RootElement.EnumerateArray().ToArray();
+        Assert.Equal(100, entries.Length);
+        var key = format == ConfigFormat.Mihomo ? "name" : "tag";
+        Assert.Equal(100, entries.Select(e => e.GetProperty(key).GetString()).Distinct().Count());
+        Assert.Equal("WARP DE FRA 01", entries[0].GetProperty(key).GetString());
+        for (int i = 0; i < entries.Length; i++)
+        {
+            if (format == ConfigFormat.Xray)
+                Assert.Equal(rows[i].Endpoint, entries[i].GetProperty("settings").GetProperty("peers")[0].GetProperty("endpoint").GetString());
+            else
+                Assert.Equal(100 - i, entries[i].GetProperty("peers")[0].GetProperty("port").GetInt32());
+        }
+    }
+
+    private static JsonDocument ParseProxies(string yaml)
+    {
+        var lines = yaml.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal("proxies:", lines[0]);
+        Assert.All(lines.Skip(1), line => Assert.StartsWith("  - ", line));
+        return JsonDocument.Parse("[" + string.Join(",", lines.Skip(1).Select(line => line[4..])) + "]");
+    }
+
+    [Fact]
+    public void BatchYaml_EscapesNamesAndKeepsAwg31AndIPv6()
+    {
+        var profile = ScanProfile.FromArguments("awg31", ["-a", WriteValidAccount(), "-6", "-disable-cookies",
+            "-mtu=1330", "-rekey-after=90", "-i1=<r 10>"], "0.19.0");
+        EndpointItem[] rows = [new() { Endpoint = "[2001:db8::1]:500", Node = "A\"\nB" }, new() { Endpoint = "[2001:db8::2]:500" }];
+        using var doc = ParseProxies(profile.Export(rows, ConfigFormat.Mihomo));
+        var proxy = doc.RootElement[0];
+        Assert.Equal("WARP A\"\nB 01", proxy.GetProperty("name").GetString());
+        Assert.Contains(rows[1].Endpoint, doc.RootElement[1].GetProperty("name").GetString());
+        Assert.Equal("2606:4700:110::2", proxy.GetProperty("ipv6").GetString());
+        Assert.Equal("2001:db8::1", proxy.GetProperty("peers")[0].GetProperty("server").GetString());
+        Assert.Equal(1330, proxy.GetProperty("mtu").GetInt32());
+        var awg = proxy.GetProperty("amnezia-wg-option");
+        Assert.Equal(3, awg.GetProperty("version").GetInt32());
+        Assert.Equal("16-128", awg.GetProperty("content-padding-addition").GetString());
+        Assert.Equal("90", awg.GetProperty("rekey-after-time").GetString());
+        Assert.Equal("<r 10>", awg.GetProperty("i1").GetString());
+        Assert.True(awg.GetProperty("disable-cookies").GetBoolean());
+        Assert.True(awg.GetProperty("random-trailers").GetBoolean());
+        Assert.DoesNotContain(ConfigFormat.SingBox, profile.Formats(true));
+        Assert.Throws<InvalidOperationException>(() => profile.Export(rows, ConfigFormat.Native));
+        Assert.Throws<InvalidOperationException>(() => profile.Export(Array.Empty<EndpointItem>(), ConfigFormat.Xray));
+    }
+
+    [Fact]
+    public void BatchYaml_MasqueUsesPublicKeyBodyWithoutAccountToken()
+    {
+        var path = WriteValidAccount();
+        var account = CoreService.ReadAccount(path)!;
+        account.Masque!.PeerPublicKey = "-----BEGIN PUBLIC KEY-----\nAQID\n-----END PUBLIC KEY-----";
+        File.WriteAllText(path, JsonSerializer.Serialize(account));
+        var profile = ScanProfile.FromArguments("masque-h2", ["-a", path, "-no-dns"]);
+        EndpointItem[] rows = [new() { Endpoint = "192.0.2.1:443" }, new() { Endpoint = "192.0.2.2:443" }];
+        var yaml = profile.Export(rows, ConfigFormat.Mihomo);
+        Assert.DoesNotContain("masque-tok", yaml);
+        using var doc = ParseProxies(yaml);
+        Assert.Equal("AQID", doc.RootElement[1].GetProperty("public-key").GetString());
+        Assert.Equal("h2", doc.RootElement[0].GetProperty("network").GetString());
+        Assert.False(doc.RootElement[0].TryGetProperty("dns", out _));
+        using var xray = JsonDocument.Parse(profile.Export(rows, ConfigFormat.Xray));
+        Assert.NotEqual(xray.RootElement[0].GetProperty("tag").GetString(), xray.RootElement[1].GetProperty("tag").GetString());
+    }
+
+    [Fact]
+    public void SortColumns_UsesNumbersAndKeepsMissingMeasurementsLast()
+    {
+        var low = new EndpointItem { Endpoint = "192.0.2.2:500", PingMs = 8, Loss = 0, SpeedMbps = 9 };
+        var high = new EndpointItem { Endpoint = "192.0.2.10:500", PingMs = 100, Loss = 20, SpeedMbps = 100 };
+        var none = new EndpointItem();
+        foreach (var column in new[] { "Speed", "Ping", "Loss", "Endpoint" })
+        {
+            Assert.True(EndpointItem.CompareColumn(low, high, column, false) < 0);
+            Assert.True(EndpointItem.CompareColumn(low, high, column, true) > 0);
+            if (column == "Endpoint") continue;
+            Assert.True(EndpointItem.CompareColumn(low, none, column, false) < 0);
+            Assert.True(EndpointItem.CompareColumn(low, none, column, true) < 0);
+        }
+        high.Endpoint = "192.0.2.2:2408";
+        Assert.True(EndpointItem.CompareColumn(low, high, "Endpoint", false) < 0);
+        high.Endpoint = "[2001:db8::1]:2408";
+        Assert.True(EndpointItem.CompareColumn(low, high, "Endpoint", false) < 0);
+        high.Endpoint = "192.0.2.2:80";
+        Assert.True(EndpointItem.CompareColumn(low, high, "Endpoint", false) > 0);
+        high.Endpoint = "unknown";
+        Assert.True(EndpointItem.CompareColumn(low, high, "Endpoint", false) > 0);
+    }
+
+    [Fact]
+    public void Selection_ShiftUsesSortedViewAndDoneKeepsOnlySurvivingAddresses()
+    {
+        var rows = new System.Collections.ObjectModel.ObservableCollection<EndpointItem>();
+        var index = new Dictionary<string, EndpointItem>(StringComparer.OrdinalIgnoreCase);
+        var view = new System.Windows.Data.ListCollectionView(rows);
+        ScanEndpoint[] incoming = Enumerable.Range(1, 10).Select(i =>
+            new ScanEndpoint { Endpoint = $"192.0.2.1:{i}", SpeedMbps = i == 2 ? 11 : i }).ToArray();
+        MainWindow.ReplaceResults(rows, index, incoming, null);
+        view.CustomSort = Comparer<EndpointItem>.Create((a, b) => EndpointItem.CompareColumn(a, b, "Speed", true));
+        var first = index["192.0.2.1:2"];
+        var last = index["192.0.2.1:9"];
+        first.IsMarked = last.IsMarked = true;
+        MainWindow.MarkRange(view, first, last);
+        EndpointItem[] Selected() => view.Cast<EndpointItem>().Where(r => r.IsMarked).ToArray();
+        Assert.Equal(["192.0.2.1:2", "192.0.2.1:10", "192.0.2.1:9"], Selected().Select(r => r.Endpoint));
+        view.CustomSort = null;
+        Assert.Equal([2, 9, 10], Selected().Select(r => int.Parse(r.Endpoint.Split(':')[1])));
+
+        MainWindow.ReplaceResults(rows, index, incoming.Take(9).Reverse(), null);
+        Assert.Equal(["192.0.2.1:9", "192.0.2.1:2"], Selected().Select(r => r.Endpoint));
+        Assert.NotSame(first, index[first.Endpoint]);
+        var profile = ScanProfile.FromArguments("wg", ["-a", WriteValidAccount()]);
+        using var output = ParseProxies(profile.Export(Selected(), ConfigFormat.Mihomo));
+        Assert.Equal([9, 2], output.RootElement.EnumerateArray().Select(p => p.GetProperty("peers")[0].GetProperty("port").GetInt32()));
+        MainWindow.ReplaceResults(rows, index, [], null);
+        MainWindow.ReplaceResults(rows, index, incoming, null);
+        Assert.Empty(Selected());
+    }
+
+    [Theory]
+    [InlineData("-through=192.0.2.1:500")]
+    [InlineData("-gen-i1=dns")]
+    [InlineData("-gen-junk")]
+    public void MissingCapture_HidesAllConfigFormatsUntilProfileArrives(string option)
+    {
+        var profile = ScanProfile.FromArguments("awg", ["-a", WriteValidAccount(), option]);
+        Assert.Empty(profile.Formats());
+        Assert.Empty(profile.Formats(true));
+        var saved = JsonSerializer.Deserialize<ScanProfile>(JsonSerializer.Serialize(profile))!;
+        Assert.True(saved.AwaitingProfile);
+        var ex = Assert.Throws<InvalidOperationException>(() => saved.Export("192.0.2.1:500", ConfigFormat.Native));
+        Assert.Equal(Strings.Instance.ProfileNeeded, ex.Message);
+        Assert.Equal(profile.Chain ? "Mihomo (.yaml)" : "Throne / Mihomo (.yaml)", profile.YamlLabel);
+    }
+
+    [Fact]
+    public void SaveConfig_ReplacesOnlyAfterSuccessfulWriteAndCleansUpTemporaryFile()
+    {
+        var path = Path.Combine(_tempDir, "servers.yaml");
+        CoreService.SaveConfig(path, "old");
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Assert.ThrowsAny<IOException>(() => CoreService.SaveConfig(path, "new"));
+        Assert.Equal("old", File.ReadAllText(path));
+        Assert.Single(Directory.GetFiles(_tempDir));
+        CoreService.SaveConfig(path, "new");
+        Assert.Equal("new", File.ReadAllText(path));
+        Assert.Single(Directory.GetFiles(_tempDir));
+    }
+
     [Fact]
     public void ScanArguments_OnlyRemovesOutputFlagsAndKeepsValues()
     {
@@ -297,7 +461,7 @@ public sealed class WarpscoutTests : IDisposable
     {
         Assert.Equal([ConfigFormat.Native], ScanProfile.FromArguments("wg", ["-table-off"]).Formats());
         Assert.DoesNotContain(ConfigFormat.SingBox, ScanProfile.FromArguments("wg", ["-dns=1.1.1.1"]).Formats());
-        Assert.Equal([ConfigFormat.Native], ScanProfile.FromArguments("wg", ["-through=x", "-inner-proto=awg"]).Formats());
+        Assert.Empty(ScanProfile.FromArguments("wg", ["-through=x", "-inner-proto=awg"]).Formats());
     }
 
     [Fact]
@@ -336,6 +500,8 @@ public sealed class WarpscoutTests : IDisposable
         Assert.DoesNotContain("fixture-private", saved);
         Assert.DoesNotContain("fixture-public", saved);
         profile = JsonSerializer.Deserialize<ScanProfile>(saved)!;
+        Assert.False(profile.AwaitingProfile);
+        Assert.Contains(ConfigFormat.Mihomo, profile.Formats(true));
         const string selected = "162.159.192.3:500";
         using var sing = JsonDocument.Parse(profile.Export(selected, ConfigFormat.SingBox));
         var entries = sing.RootElement;
@@ -346,6 +512,24 @@ public sealed class WarpscoutTests : IDisposable
         using var xray = JsonDocument.Parse(profile.Export(selected, ConfigFormat.Xray));
         var sockopt = xray.RootElement[1].GetProperty("streamSettings").GetProperty("sockopt");
         Assert.Equal("WG WARP OUTER", sockopt.GetProperty("dialerProxy").GetString());
+        EndpointItem[] rows = [new() { Endpoint = selected }, new() { Endpoint = "192.0.2.9:500" }];
+        foreach (var format in profile.Formats(true))
+        {
+            var output = profile.Export(rows, format);
+            using var batch = format == ConfigFormat.Mihomo ? ParseProxies(output) : JsonDocument.Parse(output);
+            Assert.Equal(3, batch.RootElement.GetArrayLength());
+            var tag = batch.RootElement[0].GetProperty(format == ConfigFormat.Mihomo ? "name" : "tag").GetString();
+            foreach (var inner in batch.RootElement.EnumerateArray().Skip(1))
+            {
+                var via = format switch
+                {
+                    ConfigFormat.Mihomo => inner.GetProperty("dialer-proxy"),
+                    ConfigFormat.SingBox => inner.GetProperty("detour"),
+                    _ => inner.GetProperty("streamSettings").GetProperty("sockopt").GetProperty("dialerProxy")
+                };
+                Assert.Equal(tag, via.GetString());
+            }
+        }
     }
 
     [Fact]

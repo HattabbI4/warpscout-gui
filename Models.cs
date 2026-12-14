@@ -201,13 +201,23 @@ public sealed class EndpointItem : INotifyPropertyChanged
     private static readonly SolidColorBrush BrushRed = FreezeBrush(248, 113, 113);
 
     private bool _isBest;
+    private bool _isMarked;
     private bool _isProxied;
     private double _pingMs;
     private double _tunPingMs;
     private double? _loss;
     private double _speedMbps;
 
-    public string Endpoint { get; set; } = "";
+    private string _endpoint = "";
+    private (byte[] Address, int Port)? _sortKey;
+    public string Endpoint
+    {
+        get => _endpoint;
+        set { _endpoint = value; _sortKey = null; }
+    }
+
+    private (byte[] Address, int Port) SortKey => _sortKey ??=
+        System.Net.IPEndPoint.TryParse(Endpoint, out var ep) ? (ep.Address.GetAddressBytes(), ep.Port) : (Array.Empty<byte>(), 0);
     public string Node { get; set; } = "";
     public string Country { get; set; } = "";
     public string City { get; set; } = "";
@@ -240,7 +250,45 @@ public sealed class EndpointItem : INotifyPropertyChanged
     public bool IsBest
     {
         get => _isBest;
-        set { _isBest = value; Notify(nameof(IsBest)); }
+        set { if (_isBest != value) { _isBest = value; Notify(); } }
+    }
+
+    public bool IsMarked
+    {
+        get => _isMarked;
+        set { if (_isMarked != value) { _isMarked = value; Notify(); } }
+    }
+
+    internal static int CompareColumn(EndpointItem a, EndpointItem b, string column, bool descending)
+    {
+        int CompareNumber(double? x, double? y)
+        {
+            if (x == null || y == null) return y.HasValue.CompareTo(x.HasValue);
+            return (descending ? -1 : 1) * x.Value.CompareTo(y.Value);
+        }
+
+        var (left, right) = descending ? (b, a) : (a, b);
+        var text = StringComparer.CurrentCultureIgnoreCase;
+        switch (column)
+        {
+            case "Ping": return CompareNumber(a.EffectivePingMs < 9999 ? a.ShownPing : null,
+                                              b.EffectivePingMs < 9999 ? b.ShownPing : null);
+            case "Speed": return CompareNumber(a.SpeedMbps > 0 ? a.SpeedMbps : null, b.SpeedMbps > 0 ? b.SpeedMbps : null);
+            case "Loss": return CompareNumber(a.Loss, b.Loss);
+            case "Node": return text.Compare(left.Node, right.Node);
+            case "Location":
+                var country = text.Compare(left.Country, right.Country);
+                return country != 0 ? country : text.Compare(left.DisplayLocation, right.DisplayLocation);
+            case "Endpoint":
+                var x = left.SortKey;
+                var y = right.SortKey;
+                var family = x.Address.Length.CompareTo(y.Address.Length);
+                if (family != 0) return family;
+                if (x.Address.Length == 0) return text.Compare(left.Endpoint, right.Endpoint);
+                var ip = x.Address.AsSpan().SequenceCompareTo(y.Address);
+                return ip != 0 ? ip : x.Port.CompareTo(y.Port);
+            default: throw new ArgumentOutOfRangeException(nameof(column));
+        }
     }
 
     public bool IsProxied
@@ -266,19 +314,28 @@ public sealed class EndpointItem : INotifyPropertyChanged
         : "—";
     public string ProxyButtonText => IsProxied ? Strings.Instance.RowProxyActive : Strings.Instance.RowProxyStart;
 
-    internal static EndpointItem FromScanEndpoint(ScanEndpoint ep, bool isProxied = false) => new()
+    internal static EndpointItem FromScanEndpoint(ScanEndpoint ep, bool isProxied = false)
     {
-        Endpoint = ep.Endpoint,
-        Node = ep.Node ?? "",
-        Country = ep.NodeCountry ?? "",
-        City = ep.NodeCity ?? "",
-        Location = ep.SeenAs ?? "",
-        PingMs = ep.PingMs ?? 0,
-        TunPingMs = ep.TunPingMs ?? 0,
-        Loss = ep.LossPct,
-        SpeedMbps = ep.SpeedMbps ?? 0,
-        IsProxied = isProxied,
-    };
+        var item = new EndpointItem
+        {
+            Endpoint = ep.Endpoint,
+            Node = ep.Node ?? "",
+            Country = ep.NodeCountry ?? "",
+            City = ep.NodeCity ?? "",
+            Location = ep.SeenAs ?? "",
+            IsProxied = isProxied
+        };
+        item.UpdateMeasurements(ep);
+        return item;
+    }
+
+    internal void UpdateMeasurements(ScanEndpoint ep)
+    {
+        PingMs = ep.PingMs ?? 0;
+        TunPingMs = ep.TunPingMs ?? 0;
+        Loss = ep.LossPct;
+        SpeedMbps = ep.SpeedMbps ?? 0;
+    }
 
     public void RefreshLocale()
     {

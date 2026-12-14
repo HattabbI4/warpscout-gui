@@ -356,6 +356,26 @@ public static class CoreService
         Check(report);
     }
 
+    internal static void SaveConfig(string path, string content)
+    {
+        var target = Path.GetFullPath(path);
+        var temp = Path.Combine(Path.GetDirectoryName(target)!, Path.GetRandomFileName());
+        var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        try
+        {
+            using (stream)
+            using (var writer = new StreamWriter(stream))
+                writer.Write(content);
+            if (File.Exists(target)) File.Replace(temp, target, null);
+            else File.Move(temp, target);
+        }
+        catch
+        {
+            File.Delete(temp);
+            throw;
+        }
+    }
+
     internal static (bool Save, string? Error) ScanCompletion(bool done, bool stopped, int exitCode, string stderr)
     {
         if (stopped) return (true, null);
